@@ -54,9 +54,6 @@ just doctest
 Unit and integration tests run with `cargo-nextest`. Documentation tests are run separately with
 `cargo test --doc` via `just doctest` (and as part of `just check`).
 
-The generated test workflow, when selected, runs on Linux, macOS, and Windows and separately verifies
-the declared MSRV.
-
 ### Feature combinations
 
 ```sh
@@ -83,5 +80,5 @@ unavoidable duplicate dependency version.
 
 ## Lockfile policy
 
-This is a library-only crate, so `Cargo.lock` is ignored. CI resolves dependencies from the declared
-version requirements.
+This is a library-only crate, so `Cargo.lock` is ignored. Builds resolve dependencies from the
+declared version requirements.
