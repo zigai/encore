@@ -1,11 +1,11 @@
-//! Integration tests for `bevel::doctor`.
+//! Integration tests for `encore::doctor`.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use bevel::cli::{EXIT_ERROR, EXIT_OK};
-use bevel::doctor::{
+use encore::cli::{EXIT_ERROR, EXIT_OK};
+use encore::doctor::{
     BuildInfo, Check, CheckStatus, ConfigPath, ConfigStatus, Fix, InstallInfo, Paths,
     RenderOptions, Report, Summary, abbreviate_home, check_path_copies_in, render_json,
     render_text,
@@ -315,7 +315,7 @@ fn quiet_mode_config_statuses_and_fix_results_render_cleanly() {
         status: ConfigStatus::Skipped,
         source: Some("--no-config".to_owned()),
     });
-    report.fixes.push(bevel::doctor::FixResult {
+    report.fixes.push(encore::doctor::FixResult {
         id: "cache.dir".to_owned(),
         action: "chmod u+rwx ~/.cache/app".to_owned(),
         result: "applied".to_owned(),

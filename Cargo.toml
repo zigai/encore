@@ -1,12 +1,12 @@
 [package]
-name = "bevel"
+name = "encore"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 description = "Opinionated Clap CLI companion for help and error boundaries, signals, job-control paging, doctor reports, and thin-rule tables."
 authors = ["zigai <ziga.ivansek@gmail.com>"]
-repository = "https://github.com/zigai/bevel"
-homepage = "https://github.com/zigai/bevel"
+repository = "https://github.com/zigai/encore"
+homepage = "https://github.com/zigai/encore"
 readme = "README.md"
 publish = false
 include = [

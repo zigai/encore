@@ -1,13 +1,13 @@
-//! Integration tests for `bevel::cli`.
+//! Integration tests for `encore::cli`.
 
 use std::io::{self, Write};
 
-use bevel::cli::{
+use clap::{CommandFactory, Parser, Subcommand};
+use encore::cli::{
     CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, JsonError, ParseOutcome,
     PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe, parse_from,
     parse_from_with, prepare, validate_command_tree, write_json, write_json_line,
 };
-use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(name = "demo", version = "1.2.3", about = "Demo CLI tool")]

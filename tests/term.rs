@@ -1,10 +1,10 @@
-//! Integration tests for `bevel::term`.
+//! Integration tests for `encore::term`.
 
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use bevel::cli::EXIT_USAGE;
-use bevel::term::{
+use encore::cli::EXIT_USAGE;
+use encore::term::{
     ConfirmError, CursorGuard, color_enabled_with_env, confirm_with_io, reset_sigpipe,
     terminal_height_from_env, terminal_size_from_env,
 };

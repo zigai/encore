@@ -1,6 +1,6 @@
-//! Integration tests for `bevel::pager`.
+//! Integration tests for `encore::pager`.
 
-use bevel::pager::{PagerCommand, resolve_pager_command, run_pager, should_page};
+use encore::pager::{PagerCommand, resolve_pager_command, run_pager, should_page};
 
 #[test]
 fn should_page_skips_non_tty_disabled_and_short_output() {

@@ -1,6 +1,6 @@
-//! Integration tests for `bevel::table`.
+//! Integration tests for `encore::table`.
 
-use bevel::table::{Column, Table, TableOptions};
+use encore::table::{Column, Table, TableOptions};
 
 #[test]
 fn renders_thin_rule_table_with_alignment_summary_and_no_vertical_borders() {
