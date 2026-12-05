@@ -179,7 +179,6 @@ pub fn run_pager(pager_cmd: &PagerCommand, content: &str) -> io::Result<()> {
 
     #[cfg(unix)]
     drop(fg_guard);
-
     return Ok(());
 }
 

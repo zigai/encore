@@ -263,6 +263,7 @@ impl ExitOutput {
     #[must_use]
     pub fn emit(&self) -> i32 {
         let mut out = io::stdout().lock();
+
         if !self.stdout.is_empty() {
             if let Err(err) = out.write_all(self.stdout.as_bytes()) {
                 return exit_code_for_io(&err);
@@ -273,6 +274,7 @@ impl ExitOutput {
         }
 
         let mut err_stream = io::stderr().lock();
+
         if !self.stderr.is_empty() {
             let _ = err_stream.write_all(self.stderr.as_bytes());
             let _ = err_stream.flush();

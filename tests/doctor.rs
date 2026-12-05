@@ -105,7 +105,6 @@ fn sample_report() -> Report {
         needs: Some("cache.dir".to_owned()),
         fix: None,
     });
-
     return report;
 }
 

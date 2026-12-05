@@ -311,6 +311,7 @@ fn shrink_secondary_columns(
                 continue;
             }
             let min_width = visible_width(&col.header).clamp(1, 4);
+
             if *width > min_width && *width > best_width {
                 best_width = *width;
                 best_idx = Some(idx);

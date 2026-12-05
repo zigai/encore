@@ -538,7 +538,6 @@ pub fn render_text(report: &Report, opts: &RenderOptions) -> String {
         "{} ok, {} info, {} warn, {} fail, {} skip",
         summary.ok, summary.info, summary.warn, summary.fail, summary.skip
     );
-
     return out;
 }
 
@@ -758,6 +757,7 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
 
         for word in paragraph.split_whitespace() {
             let word_len = word.chars().count();
+
             if current_len == 0 {
                 current.push_str(word);
                 current_len = word_len;
@@ -775,6 +775,7 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
     }
 
     let mut result = String::new();
+
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             result.push('\n');

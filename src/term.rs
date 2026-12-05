@@ -124,6 +124,7 @@ fn unix_winsize(fd: libc::c_int) -> Option<(u16, u16)> {
     // SAFETY: `ws` is a valid, aligned `libc::winsize` initialized on the stack and
     // `TIOCGWINSZ` writes only to that struct pointer.
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) };
+
     if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
         return Some((ws.ws_col, ws.ws_row));
     }
@@ -227,6 +228,7 @@ impl<W: Write> CursorGuard<W> {
     /// Returns any underlying write or flush error.
     pub fn restore(&mut self) -> io::Result<()> {
         let mut wrote = false;
+
         if self.alt_screen {
             self.alt_screen = false;
             self.writer.write_all(b"\x1b[?1049l")?;
