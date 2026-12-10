@@ -42,7 +42,8 @@ coverage:
     export CARGO_TARGET_DIR="$PWD/target"
     cargo llvm-cov clean --workspace
     cargo llvm-cov --no-report nextest --workspace --all-features
-    cargo llvm-cov report --package '*' --all-features
+    printf '\n'
+    cargo llvm-cov report --package '*'
 
 # Build a debug version
 build:
@@ -60,6 +61,7 @@ deny:
 
 # Remove generated output and caches
 clean: (remove "coverage" "lcov.info" "**/*.profraw" "target/llvm-cov-target")
+    @printf '\n'
     @cargo clean
 
 # Run the commit checks
@@ -161,7 +163,7 @@ run-checks +steps:
         if [[ -t 1 ]]; then run=(script -qefc "${run[*]@Q}" /dev/null); fi
         if "${run[@]}" < /dev/null > "$log" 2>&1; then status=ok; else status=FAIL; failed+=("$step"); fi
         printf '%-4s  %7.1fs\n' "$status" "$(LC_NUMERIC=C awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN { print b - a }')"
-        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; fi
+        if [[ "$status" == FAIL ]]; then sed 's/\r$//; s/^/    /' "$log"; printf '\n'; fi
     done
     if (( ${#failed[@]} )); then printf '%d of %d failed: %s\n' "${#failed[@]}" "$#" "${failed[*]}"; exit 1; fi
     printf 'all %d passed\n' "$#"
