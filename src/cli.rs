@@ -327,7 +327,11 @@ where
     let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
     let cmd = prepare_with(T::command(), opts);
 
-    if let Some(help_text) = maybe_render_help_subcommand_help(&cmd, &args) {
+    let mut built = cmd.clone();
+    built.build();
+    let scan = scan_command_args(&built, &args);
+
+    if let Some(help_text) = scan.help_subcommand_output {
         return ParseOutcome::Exit(ExitOutput {
             stdout: help_text,
             stderr: String::new(),
@@ -335,7 +339,7 @@ where
         });
     }
 
-    let json_mode = is_json_mode(&args);
+    let json_mode = scan.json_mode;
 
     match cmd.clone().try_get_matches_from(&args) {
         Ok(matches) => match T::from_arg_matches(&matches) {
@@ -343,72 +347,200 @@ where
                 return ParseOutcome::Parsed(parsed);
             }
             Err(err) => {
-                return ParseOutcome::Exit(format_clap_error(&cmd, &args, &err, json_mode));
+                return ParseOutcome::Exit(format_clap_error(&cmd, &scan, &err, json_mode));
             }
         },
         Err(err) => {
-            return ParseOutcome::Exit(format_clap_error(&cmd, &args, &err, json_mode));
+            return ParseOutcome::Exit(format_clap_error(&cmd, &scan, &err, json_mode));
         }
     }
 }
 
-fn is_json_mode(args: &[OsString]) -> bool {
-    for token in args.iter().skip(1) {
-        if token == "--" {
+struct CommandScan<'cmd> {
+    cmd_path: String,
+    leaf_cmd: &'cmd Command,
+    help_subcommand_output: Option<String>,
+    json_mode: bool,
+}
+
+#[derive(Default)]
+struct PendingOption {
+    remaining: usize,
+    allow_hyphen_values: bool,
+    allow_negative_numbers: bool,
+}
+
+impl PendingOption {
+    fn consumes(&self, token: &OsString) -> bool {
+        if self.remaining == 0 {
             return false;
         }
-        if token == "--json" {
+        if let Some(text) = token.to_str() {
+            if !text.starts_with('-') || text == "-" {
+                return true;
+            }
+            if self.allow_hyphen_values {
+                return true;
+            }
+            return self.allow_negative_numbers && looks_like_negative_number(text);
+        }
+
+        if !token.as_encoded_bytes().starts_with(b"-") {
             return true;
         }
+        return self.allow_hyphen_values;
     }
-    return false;
 }
 
-fn maybe_render_help_subcommand_help(cmd: &Command, args: &[OsString]) -> Option<String> {
-    let mut built = cmd.clone();
-    built.build();
-
-    let mut current = &built;
-    let mut saw_help_subcommand = false;
+fn scan_command_args<'cmd>(built: &'cmd Command, args: &[OsString]) -> CommandScan<'cmd> {
+    let mut path_parts = vec![built.get_name().to_owned()];
+    let mut current = built;
+    let mut pending = PendingOption::default();
+    let mut descending = true;
+    let mut json_mode = false;
+    let mut help_parent: Option<&'cmd Command> = None;
+    let mut help_subcmd: Option<&'cmd Command> = None;
+    let mut help_target: Option<&'cmd Command> = None;
+    let mut help_subcommand_output: Option<String> = None;
 
     for token in args.iter().skip(1) {
+        if pending.consumes(token) {
+            pending.remaining -= 1;
+            continue;
+        }
+        pending = PendingOption::default();
+
         if token == "--" {
             break;
         }
+
         let Some(text) = token.to_str() else {
+            descending = false;
             continue;
         };
 
-        if saw_help_subcommand {
-            if text == "--help" {
-                let mut help_cmd = current.clone();
-
-                let mut rendered = help_cmd.render_help().to_string();
-                if !rendered.ends_with('\n') {
-                    rendered.push('\n');
-                }
-                return Some(rendered);
+        if text.starts_with('-') && text != "-" {
+            if text == "--json" {
+                json_mode = true;
             }
 
+            if text == "--help" && help_subcommand_output.is_none() && descending {
+                if let Some(help_cmd) = help_subcmd {
+                    let mut target = help_target.unwrap_or(help_cmd).clone();
+                    let mut rendered = target.render_help().to_string();
+                    if !rendered.ends_with('\n') {
+                        rendered.push('\n');
+                    }
+                    help_subcommand_output = Some(rendered);
+                }
+            }
+
+            pending = consume_option_token(current, text);
             continue;
         }
 
-        if text.starts_with('-') {
+        if !descending {
+            continue;
+        }
+
+        if help_subcmd.is_some() {
+            let search_root = help_target.or(help_parent).unwrap_or(built);
+            if let Some(sub) = find_subcommand(search_root, text) {
+                help_target = Some(sub);
+                current = sub;
+            } else {
+                descending = false;
+            }
             continue;
         }
 
         if let Some(sub) = find_subcommand(current, text) {
-            current = sub;
-
+            path_parts.push(sub.get_name().to_owned());
             if sub.get_name() == "help" {
-                saw_help_subcommand = true;
+                help_parent = Some(current);
+                help_subcmd = Some(sub);
             }
+            current = sub;
         } else {
-            break;
+            descending = false;
         }
     }
 
-    return None;
+    return CommandScan {
+        cmd_path: path_parts.join(" "),
+        leaf_cmd: current,
+        help_subcommand_output,
+        json_mode,
+    };
+}
+
+fn consume_option_token(cmd: &Command, text: &str) -> PendingOption {
+    if let Some(long_body) = text.strip_prefix("--") {
+        if long_body.contains('=') {
+            return PendingOption::default();
+        }
+        let Some(arg) = find_long_arg(cmd, long_body) else {
+            return PendingOption::default();
+        };
+        return pending_for_arg(arg);
+    }
+
+    let Some(short_body) = text.strip_prefix('-') else {
+        return PendingOption::default();
+    };
+
+    let mut chars = short_body.chars();
+    while let Some(ch) = chars.next() {
+        let Some(arg) = find_short_arg(cmd, ch) else {
+            continue;
+        };
+        let pending = pending_for_arg(arg);
+        if pending.remaining > 0 {
+            if chars.as_str().is_empty() {
+                return pending;
+            }
+            return PendingOption::default();
+        }
+    }
+
+    return PendingOption::default();
+}
+
+fn pending_for_arg(arg: &Arg) -> PendingOption {
+    if !arg.get_action().takes_values() || arg.is_require_equals_set() {
+        return PendingOption::default();
+    }
+    let min_values = match arg.get_num_args() {
+        Some(range) => range.min_values(),
+        None => 1,
+    };
+    return PendingOption {
+        remaining: min_values,
+        allow_hyphen_values: arg.is_allow_hyphen_values_set(),
+        allow_negative_numbers: arg.is_allow_negative_numbers_set(),
+    };
+}
+
+fn find_long_arg<'cmd>(cmd: &'cmd Command, name: &str) -> Option<&'cmd Arg> {
+    return cmd.get_arguments().find(|arg| {
+        return arg.get_long() == Some(name)
+            || arg.get_all_aliases().is_some_and(|aliases| {
+                return aliases.contains(&name);
+            });
+    });
+}
+
+fn find_short_arg<'cmd>(cmd: &'cmd Command, short: char) -> Option<&'cmd Arg> {
+    return cmd.get_arguments().find(|arg| {
+        return arg.get_short() == Some(short)
+            || arg.get_all_short_aliases().is_some_and(|aliases| {
+                return aliases.contains(&short);
+            });
+    });
+}
+
+fn looks_like_negative_number(text: &str) -> bool {
+    return text.starts_with('-') && text.parse::<f64>().is_ok();
 }
 
 fn find_subcommand<'cmd>(cmd: &'cmd Command, token: &str) -> Option<&'cmd Command> {
@@ -420,37 +552,9 @@ fn find_subcommand<'cmd>(cmd: &'cmd Command, token: &str) -> Option<&'cmd Comman
     });
 }
 
-fn matched_command_path(cmd: &Command, args: &[OsString]) -> (String, Command) {
-    let mut built = cmd.clone();
-    built.build();
-
-    let mut path_parts = vec![built.get_name().to_owned()];
-    let mut current = &built;
-
-    for token in args.iter().skip(1) {
-        if token == "--" {
-            break;
-        }
-        let Some(text) = token.to_str() else {
-            continue;
-        };
-        if text.starts_with('-') {
-            continue;
-        }
-        if let Some(sub) = find_subcommand(current, text) {
-            path_parts.push(sub.get_name().to_owned());
-            current = sub;
-        } else {
-            break;
-        }
-    }
-
-    return (path_parts.join(" "), current.clone());
-}
-
 fn format_clap_error(
     cmd: &Command,
-    args: &[OsString],
+    scan: &CommandScan<'_>,
     err: &clap::Error,
     json_mode: bool,
 ) -> ExitOutput {
@@ -468,7 +572,7 @@ fn format_clap_error(
         }
         ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             if json_mode {
-                let (cmd_path, _) = matched_command_path(cmd, args);
+                let cmd_path = &scan.cmd_path;
                 let hint = format!("Run '{cmd_path} --help' for details.");
                 let payload = JsonError::with_hint("usage", "Missing required subcommand", hint);
                 let json = payload.to_json_pretty_line();
@@ -490,7 +594,8 @@ fn format_clap_error(
             };
         }
         _ => {
-            let (cmd_path, mut leaf_cmd) = matched_command_path(cmd, args);
+            let cmd_path = &scan.cmd_path;
+            let mut leaf_cmd = scan.leaf_cmd.clone();
             let bin_name = cmd.get_name();
             let hint = format!("Run '{cmd_path} --help' for details.");
             let message = extract_concise_message(err);

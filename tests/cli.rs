@@ -1,6 +1,9 @@
 //! Integration tests for `encore::cli`.
 
+use std::ffi::OsString;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use encore::cli::{
@@ -344,4 +347,126 @@ fn json_writers_format_correctly_and_survive_broken_pipe_without_flushing() {
     assert!(!is_broken_pipe(&other_err));
     assert_eq!(exit_code_for_io(&broken_err), EXIT_SIGPIPE);
     assert_eq!(exit_code_for_io(&other_err), EXIT_ERROR);
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "optdemo", about = "Demo with global value option")]
+struct OptDemoCli {
+    #[arg(long, short = 'c', global = true, value_name = "PATH")]
+    config: Option<String>,
+
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: DemoCommand,
+}
+
+fn exit_stdout<T: Parser + std::fmt::Debug>(args: &[&str]) -> String {
+    match parse_from::<T, _, _>(args.iter().copied()) {
+        ParseOutcome::Exit(out) => {
+            assert_eq!(out.exit_code, EXIT_OK);
+            return out.stdout;
+        }
+        ParseOutcome::Parsed(cli) => panic!("expected exit outcome, got {cli:?}"),
+    }
+}
+
+#[test]
+fn help_subcommand_with_trailing_help_shows_named_subcommand_help() {
+    let inspect_help = exit_stdout::<DemoCli>(&["demo", "help", "inspect", "--help"]);
+    assert!(
+        inspect_help.contains("Usage: demo inspect"),
+        "got: {inspect_help}"
+    );
+
+    let nested_help = exit_stdout::<DemoCli>(&["demo", "help", "config", "show", "--help"]);
+    assert!(
+        nested_help.contains("Usage: demo config show"),
+        "got: {nested_help}"
+    );
+
+    let group_help = exit_stdout::<DemoCli>(&["demo", "config", "help", "show", "--help"]);
+    assert!(
+        group_help.contains("Usage: demo config show"),
+        "got: {group_help}"
+    );
+}
+
+#[test]
+fn help_routing_ignores_option_values_named_help_or_subcommand() {
+    let root_help = exit_stdout::<OptDemoCli>(&["optdemo", "--help"]);
+
+    assert_eq!(
+        exit_stdout::<OptDemoCli>(&["optdemo", "--config", "help", "--help"]),
+        root_help
+    );
+    assert_eq!(
+        exit_stdout::<OptDemoCli>(&["optdemo", "-c", "help", "--help"]),
+        root_help
+    );
+    assert_eq!(
+        exit_stdout::<OptDemoCli>(&["optdemo", "-chelp", "--help"]),
+        root_help
+    );
+    assert_eq!(
+        exit_stdout::<OptDemoCli>(&["optdemo", "--config=help", "--help"]),
+        root_help
+    );
+
+    let ParseOutcome::Exit(err_out) =
+        parse_from::<OptDemoCli, _, _>(["optdemo", "--config", "inspect", "--bogus"])
+    else {
+        panic!("expected usage error");
+    };
+    assert_eq!(err_out.exit_code, EXIT_USAGE);
+    assert!(
+        err_out.stderr.contains("Run 'optdemo --help' for details."),
+        "got: {}",
+        err_out.stderr
+    );
+
+    let ParseOutcome::Exit(sub_err_out) =
+        parse_from::<OptDemoCli, _, _>(["optdemo", "--config", "help", "inspect", "--bogus"])
+    else {
+        panic!("expected usage error on inspect");
+    };
+    assert_eq!(sub_err_out.exit_code, EXIT_USAGE);
+    assert!(
+        sub_err_out
+            .stderr
+            .contains("Run 'optdemo inspect --help' for details."),
+        "got: {}",
+        sub_err_out.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_positional_does_not_skip_to_later_help_subcommand() {
+    let invalid = OsString::from_vec(vec![0xff]);
+    let args = vec![
+        OsString::from("optdemo"),
+        invalid.clone(),
+        OsString::from("help"),
+        OsString::from("--help"),
+    ];
+    let ParseOutcome::Exit(out) = parse_from::<OptDemoCli, _, _>(args) else {
+        panic!("expected usage error for invalid UTF-8 positional");
+    };
+    assert_eq!(out.exit_code, EXIT_USAGE);
+    assert!(out.stdout.is_empty(), "got stdout: {}", out.stdout);
+
+    let via_option_args = vec![
+        OsString::from("optdemo"),
+        OsString::from("--config"),
+        invalid,
+        OsString::from("help"),
+        OsString::from("--help"),
+    ];
+    let ParseOutcome::Exit(help_out) = parse_from::<OptDemoCli, _, _>(via_option_args) else {
+        panic!("expected help exit when invalid UTF-8 is consumed as option value");
+    };
+    assert_eq!(help_out.exit_code, EXIT_OK);
+    assert!(help_out.stdout.contains("Usage: optdemo help"));
 }

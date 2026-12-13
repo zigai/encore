@@ -188,6 +188,7 @@ fn split_command(input: &str) -> Vec<String> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut double_escaped = false;
     let mut has_token = false;
 
     for ch in input.chars() {
@@ -195,6 +196,19 @@ fn split_command(input: &str) -> Vec<String> {
             current.push(ch);
             escaped = false;
             has_token = true;
+            continue;
+        }
+
+        if double_escaped {
+            match ch {
+                '"' | '\\' | '$' | '`' => current.push(ch),
+                '\n' => {}
+                _ => {
+                    current.push('\\');
+                    current.push(ch);
+                }
+            }
+            double_escaped = false;
             continue;
         }
 
@@ -214,7 +228,7 @@ fn split_command(input: &str) -> Vec<String> {
                     in_double = false;
                 }
                 '\\' => {
-                    escaped = true;
+                    double_escaped = true;
                 }
                 _ => {
                     current.push(ch);
@@ -248,6 +262,10 @@ fn split_command(input: &str) -> Vec<String> {
                 has_token = true;
             }
         }
+    }
+
+    if double_escaped {
+        current.push('\\');
     }
 
     if has_token {

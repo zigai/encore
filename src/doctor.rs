@@ -2,15 +2,20 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+#[cfg(unix)]
+use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{EXIT_ERROR, EXIT_OK};
+use crate::table::visible_width;
 use crate::term;
 
 /// Map of non-secret environment variables displayed in a [`Report`].
@@ -511,8 +516,12 @@ fn is_executable_file(path: &Path) -> bool {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        return (meta.permissions().mode() & 0o111) != 0;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `libc::access` only reads it.
+        return unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 };
     }
 
     #[cfg(not(unix))]
@@ -643,7 +652,7 @@ fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions, home: O
     let name_width = visible_checks
         .iter()
         .map(|check| {
-            return short_check_name(check).chars().count();
+            return visible_width(short_check_name(check));
         })
         .max()
         .unwrap_or(0)
@@ -689,7 +698,8 @@ fn write_check_row(
     };
 
     let name = short_check_name(check);
-    let prefix = format!("  {styled_status}  {name:<name_width$}  ");
+    let name_pad = " ".repeat(name_width.saturating_sub(visible_width(name)));
+    let prefix = format!("  {styled_status}  {name}{name_pad}  ");
     let message = abbreviate_home(&check.message, home);
 
     match opts.tty_width {
@@ -756,7 +766,7 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
         let mut current_len = 0;
 
         for word in paragraph.split_whitespace() {
-            let word_len = word.chars().count();
+            let word_len = visible_width(word);
 
             if current_len == 0 {
                 current.push_str(word);
@@ -815,15 +825,50 @@ pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
 
         result.push_str(before);
 
-        let boundary_ok = match after.chars().next() {
+        let prev_char = before.chars().next_back().or_else(|| {
+            return result.chars().next_back();
+        });
+        let leading_ok = match prev_char {
             None => true,
             Some(ch) => matches!(
                 ch,
-                '/' | '\\' | ' ' | '\t' | '\n' | ':' | ',' | ')' | '"' | '\''
+                ' ' | '\t'
+                    | '\n'
+                    | '\r'
+                    | '='
+                    | ':'
+                    | ';'
+                    | ','
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | '"'
+                    | '\''
+            ),
+        };
+        let trailing_ok = match after.chars().next() {
+            None => true,
+            Some(ch) => matches!(
+                ch,
+                '/' | '\\'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
+                    | ':'
+                    | ';'
+                    | ','
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | '"'
+                    | '\''
             ),
         };
 
-        if boundary_ok {
+        if leading_ok && trailing_ok {
             result.push('~');
         } else {
             result.push_str(home_trimmed);

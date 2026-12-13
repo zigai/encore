@@ -70,3 +70,22 @@ fn run_pager_ignores_broken_pipe_when_pager_exits_early() {
     let large_payload = "0123456789abcdef\n".repeat(32_768);
     run_pager(&early_exit, &large_payload).expect("early pager exit must not fail with EPIPE");
 }
+
+#[test]
+fn double_quoted_backslash_preserves_literal_before_ordinary_chars() {
+    let prompt_escape = resolve_pager_command(Some("\"a\\nb\" arg"));
+    assert_eq!(prompt_escape.program, "a\\nb");
+    assert_eq!(prompt_escape.args, ["arg"]);
+
+    let windows_path = resolve_pager_command(Some("\"C:\\Program Files\\pager\" -x"));
+    assert_eq!(windows_path.program, "C:\\Program Files\\pager");
+    assert_eq!(windows_path.args, ["-x"]);
+
+    let special_escapes =
+        resolve_pager_command(Some("\"a\\\\b\" \"say \\\"hi\\\"\" \"\\$PAGER \\`id\\`\""));
+    assert_eq!(special_escapes.program, "a\\b");
+    assert_eq!(special_escapes.args, ["say \"hi\"", "$PAGER `id`"]);
+
+    let trailing_backslash = resolve_pager_command(Some("\"abc\\"));
+    assert_eq!(trailing_backslash.program, "abc\\");
+}

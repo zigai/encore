@@ -336,3 +336,105 @@ fn quiet_mode_config_statuses_and_fix_results_render_cleanly() {
     assert_eq!(parsed["fixes"][0]["id"], "cache.dir");
     assert_eq!(parsed["fixes"][0]["result"], "applied");
 }
+
+#[test]
+fn abbreviate_home_requires_leading_and_trailing_boundaries() {
+    let home = PathBuf::from("/srv/alice");
+
+    assert_eq!(
+        abbreviate_home("/mnt/srv/alice/db", Some(&home)),
+        "/mnt/srv/alice/db"
+    );
+    assert_eq!(
+        abbreviate_home("https://site.test/srv/alice/x", Some(&home)),
+        "https://site.test/srv/alice/x"
+    );
+    assert_eq!(
+        abbreviate_home("/mnt//srv/alice/db", Some(&home)),
+        "/mnt//srv/alice/db"
+    );
+    assert_eq!(
+        abbreviate_home("/srv/alice/sub/srv/alice", Some(&home)),
+        "~/sub/srv/alice"
+    );
+    assert_eq!(abbreviate_home("/srv/alice/db", Some(&home)), "~/db");
+    assert_eq!(
+        abbreviate_home("see /srv/alice/a and \"/srv/alice/b\"", Some(&home)),
+        "see ~/a and \"~/b\""
+    );
+    assert_eq!(
+        abbreviate_home("/usr/bin:/srv/alice/bin", Some(&home)),
+        "/usr/bin:~/bin"
+    );
+    assert_eq!(abbreviate_home("HOME=/srv/alice", Some(&home)), "HOME=~");
+}
+
+#[cfg(unix)]
+#[test]
+fn check_path_copies_ignores_binaries_current_user_cannot_execute() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("mytool");
+    fs::write(&bin, "#!/bin/sh\n").expect("write");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o001)).expect("chmod 001");
+
+    let path = env::join_paths([tmp.path()]).expect("join");
+    let only_other_x = check_path_copies_in("mytool", Some(&path));
+    assert_eq!(only_other_x.status, CheckStatus::Info);
+
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let non_exec = check_path_copies_in("mytool", Some(&path));
+    assert_eq!(non_exec.status, CheckStatus::Info);
+
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let owner_exec = check_path_copies_in("mytool", Some(&path));
+    assert_eq!(owner_exec.status, CheckStatus::Ok);
+}
+
+#[test]
+fn doctor_check_rows_align_and_wrap_wide_characters_by_columns() {
+    let mut report = Report::new(
+        "app",
+        "1.0.0",
+        BuildInfo {
+            commit: None,
+            date: None,
+            target: "linux/amd64".to_owned(),
+        },
+        InstallInfo {
+            executable: "/usr/bin/app".to_owned(),
+            method: None,
+        },
+    );
+    report.add_check(Check {
+        id: "config.日本語名称".to_owned(),
+        group: "Config".to_owned(),
+        status: CheckStatus::Ok,
+        message: "ok".to_owned(),
+        details: Vec::new(),
+        needs: None,
+        fix: None,
+    });
+    report.add_check(Check {
+        id: "config.alpha".to_owned(),
+        group: "Config".to_owned(),
+        status: CheckStatus::Ok,
+        message: "日本語日本語 日本語日本語".to_owned(),
+        details: Vec::new(),
+        needs: None,
+        fix: None,
+    });
+
+    let opts = RenderOptions::plain().tty_width(Some(38));
+    let rendered = render_text(&report, &opts);
+    let check_lines: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            return line.starts_with("  ok    ");
+        })
+        .collect();
+    assert_eq!(check_lines.len(), 2);
+    assert_eq!(check_lines[0], "  ok    日本語名称  ok");
+    assert_eq!(check_lines[1], "  ok    alpha       日本語日本語");
+}
