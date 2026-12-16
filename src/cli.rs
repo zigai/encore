@@ -673,6 +673,17 @@ pub struct JsonErrorDetail {
     pub hint: Option<String>,
 }
 
+/// Failure while serializing a value to JSON.
+#[derive(Debug, Error)]
+#[error("failed to serialize JSON")]
+pub struct JsonEncodeError(#[source] serde_json::Error);
+
+impl JsonEncodeError {
+    pub(crate) const fn new(source: serde_json::Error) -> Self {
+        return Self(source);
+    }
+}
+
 impl JsonError {
     /// Creates a [`JsonError`] without a hint.
     #[must_use]
@@ -706,9 +717,9 @@ impl JsonError {
     ///
     /// # Errors
     ///
-    /// Returns any `serde_json` serialization error.
-    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
-        return serde_json::to_string_pretty(self);
+    /// Returns [`JsonEncodeError`] if JSON serialization fails.
+    pub fn to_json_pretty(&self) -> Result<String, JsonEncodeError> {
+        return serde_json::to_string_pretty(self).map_err(JsonEncodeError::new);
     }
 
     fn to_json_pretty_line(&self) -> String {

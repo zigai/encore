@@ -282,9 +282,12 @@ pub enum ConfirmError {
     /// Confirmation was requested without `--yes` while standard input is not a TTY.
     #[error("interactive confirmation requires a terminal; pass --yes to continue")]
     NonInteractive,
-    /// Reading the answer or writing the prompt failed.
-    #[error("confirmation I/O failed: {0}")]
-    Io(#[from] io::Error),
+    /// Writing or flushing the confirmation prompt failed.
+    #[error("failed to write confirmation prompt")]
+    WritePrompt(#[source] io::Error),
+    /// Reading the confirmation answer failed.
+    #[error("failed to read confirmation response")]
+    ReadResponse(#[source] io::Error),
 }
 
 impl ConfirmError {
@@ -293,7 +296,7 @@ impl ConfirmError {
     pub fn exit_code(&self) -> i32 {
         return match self {
             Self::NonInteractive => EXIT_USAGE,
-            Self::Io(err) => exit_code_for_io(err),
+            Self::WritePrompt(err) | Self::ReadResponse(err) => exit_code_for_io(err),
         };
     }
 }
@@ -307,7 +310,7 @@ impl ConfirmError {
 /// # Errors
 ///
 /// Returns [`ConfirmError::NonInteractive`] when `stdin` is not a TTY and `yes` is
-/// `false`, or [`ConfirmError::Io`] on stream failure.
+/// `false`, or [`ConfirmError::WritePrompt`] / [`ConfirmError::ReadResponse`] on stream failure.
 pub fn confirm(prompt: &str, yes: bool) -> Result<bool, ConfirmError> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
@@ -324,7 +327,7 @@ pub fn confirm(prompt: &str, yes: bool) -> Result<bool, ConfirmError> {
 /// # Errors
 ///
 /// Returns [`ConfirmError::NonInteractive`] when `!is_tty && !yes`, or
-/// [`ConfirmError::Io`] on stream failure.
+/// [`ConfirmError::WritePrompt`] / [`ConfirmError::ReadResponse`] on stream failure.
 pub fn confirm_with_io<R: BufRead, W: Write>(
     prompt: &str,
     yes: bool,
@@ -342,11 +345,13 @@ pub fn confirm_with_io<R: BufRead, W: Write>(
 
     let mut line = String::new();
     loop {
-        write!(writer, "{prompt} [y/N] ")?;
-        writer.flush()?;
+        write!(writer, "{prompt} [y/N] ").map_err(ConfirmError::WritePrompt)?;
+        writer.flush().map_err(ConfirmError::WritePrompt)?;
 
         line.clear();
-        let bytes = reader.read_line(&mut line)?;
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(ConfirmError::ReadResponse)?;
 
         if bytes == 0 {
             return Ok(false);
@@ -362,7 +367,7 @@ pub fn confirm_with_io<R: BufRead, W: Write>(
                 return Ok(true);
             }
             _ => {
-                writeln!(writer, "Please answer yes or no.")?;
+                writeln!(writer, "Please answer yes or no.").map_err(ConfirmError::WritePrompt)?;
             }
         }
     }

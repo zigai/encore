@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{EXIT_ERROR, EXIT_OK};
+use crate::cli::{EXIT_ERROR, EXIT_OK, JsonEncodeError};
 use crate::table::visible_width;
 use crate::term;
 
@@ -911,8 +911,8 @@ fn is_empty_slice<T>(slice: &[T]) -> bool {
 ///
 /// # Errors
 ///
-/// Returns any `serde_json` serialization error.
-pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
+/// Returns [`JsonEncodeError`] if JSON serialization fails.
+pub fn render_json(report: &Report) -> Result<String, JsonEncodeError> {
     let dto = ReportJson {
         version: &report.version,
         build: &report.build,
@@ -925,7 +925,7 @@ pub fn render_json(report: &Report) -> Result<String, serde_json::Error> {
         verdict: report.verdict(),
         summary: report.summary(),
     };
-    let mut rendered = serde_json::to_string_pretty(&dto)?;
+    let mut rendered = serde_json::to_string_pretty(&dto).map_err(JsonEncodeError::new)?;
     rendered.push('\n');
     return Ok(rendered);
 }
