@@ -1,7 +1,9 @@
 //! Terminal detection, ANSI color policy, cursor restoration, `SIGPIPE`, and confirmations.
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Stderr, Stdout, Write};
 
 use thiserror::Error;
@@ -49,6 +51,56 @@ where
     }
 
     return true;
+}
+
+/// Escapes control characters so untrusted text can be printed to a terminal.
+///
+/// Covers C0, DEL, C1 and the bidirectional formatting characters. Newline,
+/// carriage return and tab become `\n`, `\r` and `\t`; the others become forms
+/// such as `\x1b` or `\u202e`. Backslashes already in the text stay as they are,
+/// so the result cannot be decoded back.
+#[must_use]
+pub fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(needs_escape) {
+        return Cow::Borrowed(text);
+    }
+
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_escaped(&mut escaped, ch);
+    }
+    return Cow::Owned(escaped);
+}
+
+pub(crate) fn needs_escape(ch: char) -> bool {
+    return ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        );
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+pub(crate) fn push_escaped(out: &mut String, ch: char) {
+    match ch {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        _ if !needs_escape(ch) => out.push(ch),
+        _ if u32::from(ch) < 0x100 => {
+            let _ = write!(out, "\\x{:02x}", u32::from(ch));
+        }
+        _ => {
+            let _ = write!(out, "\\u{:04x}", u32::from(ch));
+        }
+    }
 }
 
 /// Queries the current terminal dimensions as `(columns, rows)`.

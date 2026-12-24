@@ -311,3 +311,123 @@ fn osc8_hyperlinks_are_zero_width_and_close_on_truncation() {
     let data_line = long_link.lines().nth(2).expect("row line");
     assert_eq!(display_cols(data_line), 14);
 }
+
+fn render_cell(cell: &str) -> String {
+    let rendered = Table::new(vec![Column::left("v")]).row([cell]).render();
+    return rendered.lines().nth(2).expect("row line").to_owned();
+}
+
+#[test]
+fn escapes_terminal_sequences_other_than_styles_and_links() {
+    for (name, cell, expected) in [
+        ("clear screen", "a\x1b[2Jb", r"a\x1b[2Jb"),
+        ("cursor move", "\x1b[10;5H", r"\x1b[10;5H"),
+        ("private cursor mode", "\x1b[?25m", r"\x1b[?25m"),
+        ("private key mode", "\x1b[>4m", r"\x1b[>4m"),
+        ("window title", "\x1b]0;owned\x07", r"\x1b]0;owned\x07"),
+        ("device control", "\x1bPq#0\x1b\\", r"\x1bPq#0\x1b\"),
+        ("lone escape", "a\x1b", r"a\x1b"),
+        ("cut-off style", "\x1b[31", r"\x1b[31"),
+        ("cut-off link", "\x1b]8;;https://a", r"\x1b]8;;https://a"),
+        ("control in link", "\x1b]8;;a\nb\x07", r"\x1b]8;;a\nb\x07"),
+        ("C1 in link", "\x1b]8;;a\u{9c}\x07", r"\x1b]8;;a\x9c\x07"),
+        (
+            "bidi in link",
+            "\x1b]8;;\u{202e}\x07",
+            r"\x1b]8;;\u202e\x07",
+        ),
+        ("C1 sequence introducer", "\u{9b}2J", r"\x9b2J"),
+        ("bell and delete", "\x07\x7f", r"\x07\x7f"),
+    ] {
+        assert_eq!(render_cell(cell), expected, "{name}");
+    }
+}
+
+#[test]
+fn line_breaks_and_tabs_in_cells_cannot_add_lines_or_shift_columns() {
+    let rendered = Table::new(vec![Column::left("name"), Column::left("state")])
+        .row(["a\nfake  ok\r\tz", "up"])
+        .render();
+
+    let lines: Vec<&str> = rendered.split('\n').collect();
+    assert_eq!(lines.len(), 4, "{rendered:?}");
+    assert_eq!(lines[2], r"a\nfake  ok\r\tz  up");
+}
+
+#[test]
+fn escapes_bidirectional_controls_in_cells() {
+    assert_eq!(
+        render_cell("\u{202e}txt\u{2066}\u{200f}\u{061c}"),
+        r"\u202etxt\u2066\u200f\u061c"
+    );
+}
+
+#[test]
+fn escapes_headers_and_summary() {
+    let rendered = Table::new(vec![Column::left("na\x1b[2Jme")])
+        .row(["x"])
+        .summary(["to\ntal\u{202e}"])
+        .render();
+
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.len(), 5, "{rendered:?}");
+    assert_eq!(lines[0], r"na\x1b[2Jme");
+    assert_eq!(lines[4], r"to\ntal\u202e");
+}
+
+#[test]
+fn closes_styles_and_links_a_cell_leaves_open() {
+    const RESET: &str = "\x1b[0m";
+    const UNLINK: &str = "\x1b]8;;\x1b\\";
+    for (name, cell, closer) in [
+        ("color", "\x1b[31mred", RESET),
+        ("reset then set", "\x1b[0;31mred", RESET),
+        ("indexed color zero", "\x1b[38;5;0mink", RESET),
+        ("true color black", "\x1b[38;2;0;0;0mink", RESET),
+        ("one of two left open", "\x1b[1;31mred\x1b[39m", RESET),
+        ("link ended by BEL", "\x1b]8;;https://a\x07a", UNLINK),
+        ("link ended by ST", "\x1b]8;;https://a\x1b\\a", UNLINK),
+        ("set then reset", "\x1b[31;0mplain", ""),
+        ("color switched off", "\x1b[31mred\x1b[39m", ""),
+        ("bold switched off", "\x1b[1mb\x1b[22m", ""),
+        ("underline switched off", "\x1b[4:3mu\x1b[4:0m", ""),
+        ("empty reset", "\x1b[32mok\x1b[m", ""),
+    ] {
+        assert_eq!(render_cell(cell), format!("{cell}{closer}"), "{name}");
+    }
+
+    let open = "\x1b]8;;https://a\x07\x1b[31mabcdefgh";
+    let table = Table::new(vec![
+        Column::left("v").secondary(true),
+        Column::left("next"),
+    ])
+    .row([open, "n"])
+    .row(["plain", "n"]);
+
+    let full = table.render();
+    assert_eq!(
+        full.lines().nth(2),
+        Some(format!("{open}{UNLINK}{RESET}  n").as_str())
+    );
+
+    let cut = table.render_with(TableOptions::new().max_width(Some(11)));
+    assert_eq!(
+        cut.lines().nth(2),
+        Some(format!("\x1b]8;;https://a\x07\x1b[31mabcd…{UNLINK}{RESET}  n").as_str())
+    );
+}
+
+#[test]
+fn measures_escaped_cells_by_their_escaped_width() {
+    let table = Table::new(vec![Column::left("v").secondary(true), Column::right("n")])
+        .row(["a\tb\u{9b}", "1"])
+        .row(["abcdefg", "2"]);
+
+    let full = table.render();
+    let lines: Vec<&str> = full.lines().collect();
+    assert_eq!(lines[2], r"a\tb\x9b  1");
+    assert_eq!(lines[3], "abcdefg   2");
+
+    let cut = table.render_with(TableOptions::new().max_width(Some(8)));
+    assert_eq!(cut.lines().nth(2), Some(r"a\tb…  1"));
+}

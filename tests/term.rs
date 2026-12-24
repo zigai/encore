@@ -1,12 +1,13 @@
 //! Integration tests for `encore::term`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 
 use encore::cli::EXIT_USAGE;
 use encore::term::{
-    ConfirmError, CursorGuard, color_enabled_with_env, confirm_with_io, reset_sigpipe,
-    terminal_height_from_env, terminal_size_from_env,
+    ConfirmError, CursorGuard, color_enabled_with_env, confirm_with_io, escape_controls,
+    reset_sigpipe, terminal_height_from_env, terminal_size_from_env,
 };
 
 #[test]
@@ -171,4 +172,28 @@ fn confirm_enforces_safe_default_case_insensitivity_and_non_tty_refusal() {
 #[test]
 fn reset_sigpipe_runs_cleanly() {
     reset_sigpipe();
+}
+
+#[test]
+fn escape_controls_rewrites_only_control_characters_and_borrows_clean_text() {
+    let controls = ('\0'..='\u{9f}')
+        .filter(|ch| return ch.is_control())
+        .chain(['\u{061c}', '\u{200e}', '\u{200f}'])
+        .chain('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}');
+    for ch in controls {
+        let escaped = escape_controls(&ch.to_string()).into_owned();
+        assert!(
+            escaped.starts_with('\\') && escaped.is_ascii(),
+            "{ch:?} became {escaped:?}"
+        );
+    }
+
+    assert_eq!(
+        escape_controls("a\n\r\t\0\x1b\x7f\u{9b}\u{202e}z"),
+        r"a\n\r\t\x00\x1b\x7f\x9b\u202ez"
+    );
+
+    let clean = "C:\\n \u{a0}é 日本 🚀 \u{200d}\u{2029}\u{206a}";
+    assert!(matches!(escape_controls(clean), Cow::Borrowed(text) if text == clean));
 }

@@ -3,6 +3,8 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
+use crate::term::{needs_escape, push_escaped};
+
 /// Horizontal alignment of a table column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Align {
@@ -115,6 +117,10 @@ impl TableOptions {
 }
 
 /// Thin-rule console table with a single `─` header separator and zero vertical borders.
+///
+/// Headers, cells and the summary row may hold untrusted text. Rendering keeps SGR
+/// styles and OSC 8 links, closing any a cell leaves open, and escapes every other
+/// control character as [`escape_controls`](crate::term::escape_controls) does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     columns: Vec<Column>,
@@ -197,104 +203,91 @@ impl Table {
             return format!("{}\n", self.empty_message);
         }
 
-        let widths = self.compute_widths(opts);
+        let columns: Vec<Column> = self
+            .columns
+            .iter()
+            .map(|col| {
+                return Column {
+                    header: clean_cell(&col.header),
+                    align: col.align,
+                    secondary: col.secondary,
+                    max_width: col.max_width,
+                };
+            })
+            .collect();
+        let rows: Vec<Vec<String>> = self.rows.iter().map(|row| return clean_row(row)).collect();
+        let summary = self.summary.as_deref().map(clean_row);
+
+        let widths = compute_widths(&columns, rows.iter().chain(&summary), opts);
         let gap = opts.column_gap.max(1);
         let total_width = total_table_width(&widths, gap);
         let rule = "─".repeat(total_width);
 
         let mut out = String::new();
-        let headers: Vec<&str> = self
-            .columns
+        let headers: Vec<&str> = columns
             .iter()
             .map(|col| {
                 return col.header.as_str();
             })
             .collect();
-        write_formatted_row(
-            &mut out,
-            &headers,
-            &self.columns,
-            &widths,
-            gap,
-            opts.no_truncate,
-        );
+        write_formatted_row(&mut out, &headers, &columns, &widths, gap, opts.no_truncate);
         let _ = writeln!(out, "{rule}");
 
-        for row in &self.rows {
+        for row in &rows {
             let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-            write_formatted_row(
-                &mut out,
-                &cells,
-                &self.columns,
-                &widths,
-                gap,
-                opts.no_truncate,
-            );
+            write_formatted_row(&mut out, &cells, &columns, &widths, gap, opts.no_truncate);
         }
 
-        if let Some(summary) = &self.summary {
+        if let Some(summary) = &summary {
             let _ = writeln!(out, "{rule}");
             let cells: Vec<&str> = summary.iter().map(String::as_str).collect();
-            write_formatted_row(
-                &mut out,
-                &cells,
-                &self.columns,
-                &widths,
-                gap,
-                opts.no_truncate,
-            );
+            write_formatted_row(&mut out, &cells, &columns, &widths, gap, opts.no_truncate);
         }
 
         return out;
     }
+}
 
-    fn compute_widths(&self, opts: TableOptions) -> Vec<usize> {
-        let mut widths: Vec<usize> = self
-            .columns
-            .iter()
-            .map(|col| {
-                return visible_width(&col.header);
-            })
-            .collect();
+fn compute_widths<'row>(
+    columns: &[Column],
+    rows: impl Iterator<Item = &'row Vec<String>>,
+    opts: TableOptions,
+) -> Vec<usize> {
+    let mut widths: Vec<usize> = columns
+        .iter()
+        .map(|col| {
+            return visible_width(&col.header);
+        })
+        .collect();
 
-        for row in &self.rows {
-            for (cell, width) in row.iter().zip(widths.iter_mut()) {
-                let w = visible_width(cell);
-                if w > *width {
-                    *width = w;
-                }
+    for row in rows {
+        for (cell, width) in row.iter().zip(widths.iter_mut()) {
+            let w = visible_width(cell);
+            if w > *width {
+                *width = w;
             }
         }
+    }
 
-        if let Some(summary) = &self.summary {
-            for (cell, width) in summary.iter().zip(widths.iter_mut()) {
-                let w = visible_width(cell);
-                if w > *width {
-                    *width = w;
-                }
-            }
-        }
-
-        if opts.no_truncate {
-            return widths;
-        }
-
-        for (col, width) in self.columns.iter().zip(widths.iter_mut()) {
-            if let Some(cap) = col.max_width {
-                let floor = visible_width(&col.header).min(cap).max(1);
-                if *width > cap {
-                    *width = cap.max(floor);
-                }
-            }
-        }
-
-        if let Some(target_max) = opts.max_width {
-            let gap = opts.column_gap.max(1);
-            shrink_secondary_columns(&self.columns, &mut widths, gap, target_max);
-        }
-
+    if opts.no_truncate {
         return widths;
     }
+
+    for (col, width) in columns.iter().zip(widths.iter_mut()) {
+        if let Some(cap) = col.max_width {
+            let floor = visible_width(&col.header).min(cap).max(1);
+            if *width > cap {
+                *width = cap.max(floor);
+            }
+        }
+    }
+
+    if let Some(target_max) = opts.max_width {
+        let gap = opts.column_gap.max(1);
+        shrink_secondary_columns(columns, &mut widths, gap, target_max);
+    }
+
+    return widths;
 }
 
 fn shrink_secondary_columns(
@@ -396,20 +389,16 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     let mut out = String::new();
     let limit = max_width - 1;
     let mut count = 0usize;
-    let mut sgr_active = false;
-    let mut osc8_active = false;
-    let mut pending: Vec<(&str, EscapeKind)> = Vec::new();
+    let mut open = OpenState::default();
+    let mut pending: Vec<(&str, KeptSequence<'_>)> = Vec::new();
     let mut rest = text;
 
     while let Some(ch) = rest.chars().next() {
-        if ch == '\x1b' {
-            let (len, kind, complete) = scan_escape_sequence(rest);
-            let Some((esc, after)) = rest.split_at_checked(len) else {
+        if let Some((len, sequence)) = match_kept_sequence(rest) {
+            let Some((raw, after)) = rest.split_at_checked(len) else {
                 break;
             };
-            if complete {
-                pending.push((esc, kind));
-            }
+            pending.push((raw, sequence));
             rest = after;
             continue;
         }
@@ -419,15 +408,9 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
             break;
         }
 
-        for (esc, kind) in pending.drain(..) {
-            out.push_str(esc);
-            match kind {
-                EscapeKind::SgrSet => sgr_active = true,
-                EscapeKind::SgrReset => sgr_active = false,
-                EscapeKind::Osc8Open => osc8_active = true,
-                EscapeKind::Osc8Close => osc8_active = false,
-                EscapeKind::Other => {}
-            }
+        for (raw, sequence) in pending.drain(..) {
+            out.push_str(raw);
+            open.apply(&sequence);
         }
 
         out.push(ch);
@@ -440,12 +423,7 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     }
 
     out.push('…');
-    if osc8_active {
-        out.push_str("\x1b]8;;\x1b\\");
-    }
-    if sgr_active {
-        out.push_str("\x1b[0m");
-    }
+    open.push_closers(&mut out);
     return out;
 }
 
@@ -455,7 +433,7 @@ pub(crate) fn visible_width(text: &str) -> usize {
 
     while let Some(ch) = rest.chars().next() {
         if ch == '\x1b' {
-            let (len, _, _) = scan_escape_sequence(rest);
+            let len = escape_sequence_len(rest);
             let Some((_, after)) = rest.split_at_checked(len) else {
                 break;
             };
@@ -473,19 +451,150 @@ pub(crate) fn visible_width(text: &str) -> usize {
     return width;
 }
 
-#[derive(Clone, Copy)]
-enum EscapeKind {
-    SgrSet,
-    SgrReset,
-    Osc8Open,
-    Osc8Close,
-    Other,
+fn clean_row(cells: &[String]) -> Vec<String> {
+    return cells.iter().map(|cell| return clean_cell(cell)).collect();
 }
 
-fn scan_escape_sequence(text: &str) -> (usize, EscapeKind, bool) {
+fn clean_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut open = OpenState::default();
+    let mut rest = text;
+
+    while let Some(ch) = rest.chars().next() {
+        let mut len = ch.len_utf8();
+        if let Some((sequence_len, sequence)) = match_kept_sequence(rest) {
+            len = sequence_len;
+            open.apply(&sequence);
+            out.extend(rest.get(..len));
+        } else {
+            push_escaped(&mut out, ch);
+        }
+
+        let Some((_, after)) = rest.split_at_checked(len) else {
+            break;
+        };
+        rest = after;
+    }
+
+    open.push_closers(&mut out);
+    return out;
+}
+
+enum KeptSequence<'text> {
+    Style(&'text str),
+    Link { opens: bool },
+}
+
+/// Matches an SGR style or OSC 8 link at the start of `text`, the only sequences
+/// a cell may send to the terminal.
+fn match_kept_sequence(text: &str) -> Option<(usize, KeptSequence<'_>)> {
+    if let Some(body) = text.strip_prefix("\x1b[") {
+        let end = body.find(|ch: char| return !matches!(ch, '0'..='9' | ';' | ':'))?;
+        let (params, after) = body.split_at_checked(end)?;
+        let after = after.strip_prefix('m')?;
+        return Some((text.len() - after.len(), KeptSequence::Style(params)));
+    }
+
+    let body = text.strip_prefix("\x1b]8;")?;
+    let end = body.find(needs_escape)?;
+    let (payload, terminator) = body.split_at_checked(end)?;
+    let after = terminator
+        .strip_prefix('\x07')
+        .or_else(|| return terminator.strip_prefix("\x1b\\"))?;
+    let (_, uri) = payload.split_once(';')?;
+    let opens = !uri.is_empty();
+    return Some((text.len() - after.len(), KeptSequence::Link { opens }));
+}
+
+#[derive(Default)]
+struct OpenState {
+    // One bit per SGR code that switches an attribute off; bit 0 stands for
+    // attributes that only a full reset clears.
+    styles: u128,
+    link: bool,
+}
+
+impl OpenState {
+    fn apply(&mut self, sequence: &KeptSequence<'_>) {
+        match *sequence {
+            KeptSequence::Style(params) => self.apply_style(params),
+            KeptSequence::Link { opens } => self.link = opens,
+        }
+    }
+
+    fn apply_style(&mut self, params: &str) {
+        let mut params = params.split(';');
+
+        while let Some(param) = params.next() {
+            let (code, sub_params) = param
+                .split_once(':')
+                .map_or((param, None), |(code, subs)| return (code, Some(subs)));
+            let code: u32 = if code.is_empty() {
+                0
+            } else {
+                code.parse().unwrap_or(u32::MAX)
+            };
+
+            // The arguments of `38;5;n` and `38;2;r;g;b` are not codes of their own.
+            if matches!(code, 38 | 48 | 58) && sub_params.is_none() {
+                match params.next() {
+                    Some("5") => {
+                        params.next();
+                    }
+                    Some("2") => {
+                        params.nth(2);
+                    }
+                    _ => {}
+                }
+            }
+
+            let off_code = match code {
+                0 => {
+                    self.styles = 0;
+                    continue;
+                }
+                10 | 22..=25 | 27..=29 | 39 | 49 | 54 | 55 | 59 | 75 => {
+                    self.styles &= !(1 << code);
+                    continue;
+                }
+                4 if sub_params == Some("0") => {
+                    self.styles &= !(1 << 24);
+                    continue;
+                }
+                1 | 2 => 22,
+                3 | 20 => 23,
+                4 | 21 => 24,
+                5 | 6 => 25,
+                7 => 27,
+                8 => 28,
+                9 => 29,
+                11..=19 => 10,
+                30..=38 | 90..=97 => 39,
+                40..=48 | 100..=107 => 49,
+                51 | 52 => 54,
+                53 => 55,
+                58 => 59,
+                73 | 74 => 75,
+                _ => 0,
+            };
+            self.styles |= 1 << off_code;
+        }
+    }
+
+    fn push_closers(&self, out: &mut String) {
+        if self.link {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
+        if self.styles != 0 {
+            out.push_str("\x1b[0m");
+        }
+    }
+}
+
+fn escape_sequence_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let Some(&second) = bytes.get(1) else {
-        return (1, EscapeKind::Other, false);
+        return 1;
     };
 
     if second == b'[' {
@@ -498,44 +607,37 @@ fn scan_escape_sequence(text: &str) -> (usize, EscapeKind, bool) {
             }
         }
         let Some(&final_byte) = bytes.get(idx) else {
-            return (bytes.len(), EscapeKind::Other, false);
+            return bytes.len();
         };
         if (0x40..=0x7e).contains(&final_byte) {
-            let kind = if final_byte == b'm' {
-                classify_sgr(bytes.get(2..idx).unwrap_or(&[]))
-            } else {
-                EscapeKind::Other
-            };
-            return (idx + 1, kind, true);
+            return idx + 1;
         }
-        return (idx, EscapeKind::Other, false);
+        return idx;
     }
 
     if second == b']' {
         let mut idx = 2usize;
         while let Some(&byte) = bytes.get(idx) {
             if byte == 0x07 {
-                let kind = classify_osc(bytes.get(2..idx).unwrap_or(&[]));
-                return (idx + 1, kind, true);
+                return idx + 1;
             }
             if byte == 0x1b && bytes.get(idx + 1) == Some(&b'\\') {
-                let kind = classify_osc(bytes.get(2..idx).unwrap_or(&[]));
-                return (idx + 2, kind, true);
+                return idx + 2;
             }
             idx += 1;
         }
-        return (bytes.len(), EscapeKind::Other, false);
+        return bytes.len();
     }
 
     if matches!(second, b'P' | b'X' | b'^' | b'_') {
         let mut idx = 2usize;
         while let Some(&byte) = bytes.get(idx) {
             if byte == 0x1b && bytes.get(idx + 1) == Some(&b'\\') {
-                return (idx + 2, EscapeKind::Other, true);
+                return idx + 2;
             }
             idx += 1;
         }
-        return (bytes.len(), EscapeKind::Other, false);
+        return bytes.len();
     }
 
     if (0x20..=0x2f).contains(&second) {
@@ -549,55 +651,17 @@ fn scan_escape_sequence(text: &str) -> (usize, EscapeKind, bool) {
         }
         if let Some(&final_byte) = bytes.get(idx) {
             if (0x30..=0x7e).contains(&final_byte) {
-                return (idx + 1, EscapeKind::Other, true);
+                return idx + 1;
             }
         }
-        return (idx, EscapeKind::Other, false);
+        return idx;
     }
 
     if (0x30..=0x7e).contains(&second) {
-        return (2, EscapeKind::Other, true);
+        return 2;
     }
 
-    return (1, EscapeKind::Other, false);
-}
-
-fn classify_sgr(params: &[u8]) -> EscapeKind {
-    if params.is_empty() {
-        return EscapeKind::SgrReset;
-    }
-
-    let is_reset = params
-        .split(|&b| {
-            return b == b';';
-        })
-        .all(|part| {
-            return part.is_empty()
-                || part.iter().all(|&b| {
-                    return b == b'0';
-                });
-        });
-
-    if is_reset {
-        return EscapeKind::SgrReset;
-    }
-    return EscapeKind::SgrSet;
-}
-
-fn classify_osc(payload: &[u8]) -> EscapeKind {
-    let Some(rest) = payload.strip_prefix(b"8;") else {
-        return EscapeKind::Other;
-    };
-    let Some(sep_idx) = rest.iter().position(|&b| {
-        return b == b';';
-    }) else {
-        return EscapeKind::Other;
-    };
-    let uri = rest.get(sep_idx + 1..).unwrap_or(&[]);
-    if uri.is_empty() {
-        return EscapeKind::Osc8Close;
-    }
-    return EscapeKind::Osc8Open;
+    return 1;
 }
 
 fn char_display_width(ch: char) -> usize {
