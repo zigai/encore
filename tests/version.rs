@@ -33,14 +33,17 @@ struct PlainCli {
 
 fn version_stdout<T: Parser + Debug>(args: &[&str], info: Option<&VersionInfo>) -> String {
     let mut opts = PrepareOptions::new();
+
     if let Some(info) = info {
         opts = opts.version(info.clone());
     }
+
     let ParseOutcome::Exit(out) = parse_from_with::<T, _, _>(args.iter().copied(), opts) else {
         panic!("expected version exit for {args:?}");
     };
     assert_eq!(out.exit_code, EXIT_OK, "{args:?}: {}", out.stderr);
     assert!(out.stderr.is_empty(), "{args:?}: {}", out.stderr);
+
     return out.stdout;
 }
 

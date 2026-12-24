@@ -30,6 +30,7 @@ impl Sandbox {
             "[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n",
         )
         .expect("gitconfig");
+
         return sandbox;
     }
 
@@ -46,6 +47,7 @@ impl Sandbox {
 
         let mut command = Command::new(program);
         command.current_dir(directory);
+
         for (name, _) in env::vars_os() {
             let text = name.to_string_lossy();
             if ["CARGO_", "GIT_", "ENCORE_BUILD_", "RUSTFLAGS"]
@@ -55,6 +57,7 @@ impl Sandbox {
                 command.env_remove(&name);
             }
         }
+
         command
             .env("CARGO_HOME", cargo_home)
             .env("RUSTUP_HOME", rustup_home)
@@ -221,6 +224,7 @@ fn follows_edits_and_reverts_of_tracked_files() {
     let package = sandbox.package("repo/app", "edited-file");
     let notes = repository.join("notes.txt");
     fs::write(&notes, "original\n").expect("notes");
+
     sandbox.git(&repository, &["init", "--quiet"]);
     sandbox.commit_all(&repository);
     assert_eq!(package.build()[3], "false");
@@ -260,12 +264,17 @@ fn does_not_rerun_when_nothing_changed() {
     let package = sandbox.package("repo", "unchanged");
     let touched = package.path.join("touched.txt");
     let deleted = package.path.join("deleted.txt");
+
     fs::write(&touched, "same\n").expect("touched");
+
     fs::write(&deleted, "gone\n").expect("deleted");
+
     sandbox.git(&package.path, &["init", "--quiet"]);
     sandbox.commit_all(&package.path);
+
     // A stale time makes a plain `git status` rewrite the index.
     set_modified(&touched, SystemTime::now() - Duration::from_secs(3600));
+
     fs::remove_file(&deleted).expect("delete");
 
     package.build();
@@ -290,6 +299,7 @@ fn ignores_a_repository_that_does_not_track_the_package() {
     let sandbox = Sandbox::new();
     let repository = sandbox.path("dotfiles");
     let package = sandbox.package("dotfiles/registry/unpacked", "untracked");
+
     fs::write(repository.join("profile"), "export EDITOR=vi\n").expect("profile");
     sandbox.git(&repository, &["init", "--quiet"]);
     sandbox.git(&repository, &["add", "profile"]);
@@ -368,6 +378,7 @@ fn tracks_the_commit_of_a_linked_worktree() {
         &linked.path,
         &["commit", "--quiet", "--allow-empty", "--message", "empty"],
     );
+
     mark_changed(&main.path.join(".git/refs/heads/side"));
 
     assert_eq!(linked.build()[1], sandbox.head(&linked.path));

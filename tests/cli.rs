@@ -607,6 +607,7 @@ fn json_flag_of_a_wrapped_command_keeps_errors_human() {
     ] {
         assert!(!reports_json::<WrapCli>(args), "{args:?}");
     }
+
     assert!(!reports_json::<PluginCli>(&[
         "plug",
         "--retries",
@@ -718,6 +719,7 @@ fn format_flag_selects_json_errors_by_its_last_value() {
         let args = [&["fmt", "show"][..], spelling].concat();
         assert!(reports_json::<FormatCli>(&args), "{args:?}");
     }
+
     for spelling in [
         &["--format", "table"][..],
         &["--format", "json", "--format", "table"],
@@ -773,6 +775,7 @@ fn environment_selects_json_errors_when_the_command_line_does_not() {
         assert!(!reports_json::<EnvFormatCli>(&[
             "envfmt", "disabled", "--bogus"
         ]));
+
         return;
     }
 

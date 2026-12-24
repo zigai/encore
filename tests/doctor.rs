@@ -384,10 +384,12 @@ fn check_path_copies_ignores_binaries_current_user_cannot_execute() {
     assert_eq!(only_other_x.status, CheckStatus::Info);
 
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
     let non_exec = check_path_copies_in("mytool", Some(&path));
     assert_eq!(non_exec.status, CheckStatus::Info);
 
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
     let owner_exec = check_path_copies_in("mytool", Some(&path));
     assert_eq!(owner_exec.status, CheckStatus::Ok);
 }

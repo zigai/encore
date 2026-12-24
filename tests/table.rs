@@ -109,6 +109,7 @@ fn osc_terminated(text: &str) -> bool {
     while i < bytes.len() {
         if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b']') {
             i += 2;
+
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == 0x07 {
@@ -146,6 +147,7 @@ fn display_cols(text: &str) -> usize {
             if i < bytes.len() {
                 i += 1;
             }
+
             continue;
         }
         if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b']') {
@@ -161,6 +163,7 @@ fn display_cols(text: &str) -> usize {
                 }
                 i += 1;
             }
+
             continue;
         }
         let ch = text[i..].chars().next().expect("valid char boundary");

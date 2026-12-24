@@ -208,6 +208,7 @@ fn split_command(input: &str) -> Vec<String> {
                     current.push(ch);
                 }
             }
+
             double_escaped = false;
             continue;
         }

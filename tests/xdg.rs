@@ -196,6 +196,7 @@ fn home_is_required_only_for_default_paths() {
     for platform in PLATFORMS {
         for home in [None, Some(""), Some("relative/home")] {
             let mut vars = Vec::new();
+
             if let Some(home) = home {
                 vars.extend([("HOME", home), ("USERPROFILE", home)]);
             }
@@ -217,6 +218,7 @@ fn home_is_required_only_for_default_paths() {
                 ("XDG_STATE_HOME", "/xdg/state"),
             ]);
             let with_overrides = dirs(platform, &vars);
+
             for result in [
                 with_overrides.config(),
                 with_overrides.data(),

@@ -373,6 +373,7 @@ where
     let parsed = cmd.try_get_matches_from(&args).and_then(|matches| {
         return T::from_arg_matches(&matches);
     });
+
     return match parsed {
         Ok(parsed) => ParseOutcome::Parsed(parsed),
         Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
@@ -559,6 +560,7 @@ impl<'cmd> Scanner<'cmd> {
         let Some(help) = self.help else {
             return;
         };
+
         if self.help_output.is_some() || !self.descending {
             return;
         }
@@ -611,10 +613,12 @@ impl<'cmd> Scanner<'cmd> {
                         self.enter(sub);
                     }
                 }
+
                 continue;
             };
 
             let rest = chars.as_str();
+
             if max_values(arg) == 0 {
                 self.see_flag(arg, None);
                 continue;
@@ -633,6 +637,7 @@ impl<'cmd> Scanner<'cmd> {
             } else {
                 self.see_flag(arg, Some(rest));
             }
+
             return;
         }
     }
@@ -727,6 +732,7 @@ impl<'cmd> Scanner<'cmd> {
 
         self.valid_arg_found = true;
         let terminated = is_terminator(arg, token);
+
         if !terminated && is_multiple(arg) {
             self.expecting = Expecting::PositionalValues(arg);
         } else {
@@ -744,6 +750,7 @@ impl<'cmd> Scanner<'cmd> {
     // cannot take it: `allow_missing_positional`, or `<src>... <dst>`.
     fn skip_to_last_positional(&mut self, next: Option<&OsStr>) {
         let count = self.current.get_positionals().count();
+
         if self.position + 1 != count {
             return;
         }
@@ -779,6 +786,7 @@ impl<'cmd> Scanner<'cmd> {
                     return self.matching_subcommand(name).is_some();
                 });
         });
+
         if skip {
             self.position += 1;
         }
@@ -815,6 +823,7 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &[OsString]) -> CommandSc
 fn default_json_mode(cmd: &Command) -> bool {
     return cmd.get_arguments().any(|arg| {
         let json_flag = arg.get_long() == Some("json");
+
         if !json_flag && !is_json_format_arg(arg) {
             return false;
         }
@@ -829,6 +838,7 @@ fn default_json_mode(cmd: &Command) -> bool {
 
         return value.is_some_and(|value| {
             let text = value.to_string_lossy();
+
             if json_flag {
                 return is_truthy(&text);
             }
@@ -888,6 +898,7 @@ fn is_number(text: &str) -> bool {
             _ => return false,
         }
     }
+
     return !text.is_empty() && exponent.is_none_or(|index| return index + 1 != text.len());
 }
 
@@ -1017,7 +1028,6 @@ fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) ->
     };
     let root_version = version_of(scan.root_cmd);
     let reached = scan.version_cmd.unwrap_or(scan.leaf_cmd);
-
     let own = version_of(reached).filter(|own| return root_version.as_ref() != Some(own));
     let info = own.map_or_else(
         || {

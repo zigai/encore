@@ -404,6 +404,7 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
         }
 
         let char_width = char_display_width(ch);
+
         if count + char_width > limit {
             break;
         }
@@ -462,6 +463,7 @@ fn clean_cell(text: &str) -> String {
 
     while let Some(ch) = rest.chars().next() {
         let mut len = ch.len_utf8();
+
         if let Some((sequence_len, sequence)) = match_kept_sequence(rest) {
             len = sequence_len;
             open.apply(&sequence);

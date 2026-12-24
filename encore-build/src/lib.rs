@@ -64,6 +64,7 @@ where
     ];
 
     let mut lines = Vec::new();
+
     for (name, detected_value) in variables {
         lines.push(format!("cargo::rerun-if-env-changed={name}"));
 
