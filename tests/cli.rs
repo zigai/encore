@@ -1,15 +1,18 @@
 //! Integration tests for `encore::cli`.
 
+use std::env;
 use std::ffi::OsString;
+use std::fmt::Debug;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+use std::process::Command;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use encore::cli::{
-    CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, JsonError, ParseOutcome,
-    PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe, parse_from,
-    parse_from_with, prepare, validate_command_tree, write_json, write_json_line,
+    CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, ExitOutput, JsonError,
+    ParseOutcome, PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe,
+    parse_from, parse_from_with, prepare, validate_command_tree, write_json, write_json_line,
 };
 
 #[derive(Debug, Parser)]
@@ -150,7 +153,7 @@ fn bare_group_in_json_mode_emits_structured_stderr_only() {
     );
 
     let parsed: JsonError = serde_json::from_str(&output.stderr).expect("valid json error");
-    assert_eq!(parsed.error.code, "usage");
+    assert_eq!(parsed.error.code, "missing_subcommand");
     assert!(
         parsed
             .error
@@ -263,7 +266,7 @@ fn leaf_error_in_json_mode_emits_structured_stderr_json() {
     assert!(output.stderr.contains("\n  \"error\": {\n"));
 
     let parsed: JsonError = serde_json::from_str(&output.stderr).expect("valid json error");
-    assert_eq!(parsed.error.code, "usage");
+    assert_eq!(parsed.error.code, "invalid_argument");
     assert!(!parsed.error.message.is_empty());
     assert_eq!(
         parsed.error.hint.as_deref(),
@@ -275,7 +278,7 @@ fn leaf_error_in_json_mode_emits_structured_stderr_json() {
 fn default_action_root_allows_bare_invocation_while_nested_group_requires_subcommand() {
     let opts = PrepareOptions::new().default_action_root(true);
 
-    let root = parse_from_with::<DefaultRootCli, _, _>(["note"], opts);
+    let root = parse_from_with::<DefaultRootCli, _, _>(["note"], opts.clone());
     let ParseOutcome::Parsed(parsed) = root else {
         panic!("expected bare root to parse with default_action_root");
     };
@@ -362,7 +365,7 @@ struct OptDemoCli {
     command: DemoCommand,
 }
 
-fn exit_stdout<T: Parser + std::fmt::Debug>(args: &[&str]) -> String {
+fn exit_stdout<T: Parser + Debug>(args: &[&str]) -> String {
     match parse_from::<T, _, _>(args.iter().copied()) {
         ParseOutcome::Exit(out) => {
             assert_eq!(out.exit_code, EXIT_OK);
@@ -469,4 +472,414 @@ fn non_utf8_positional_does_not_skip_to_later_help_subcommand() {
     };
     assert_eq!(help_out.exit_code, EXIT_OK);
     assert!(help_out.stdout.contains("Usage: optdemo help"));
+}
+
+fn exit_output<T: Parser + Debug>(args: &[&str]) -> ExitOutput {
+    match parse_from::<T, _, _>(args.iter().copied()) {
+        ParseOutcome::Exit(out) => return out,
+        ParseOutcome::Parsed(cli) => panic!("expected exit outcome for {args:?}, got {cli:?}"),
+    }
+}
+
+fn reports_json<T: Parser + Debug>(args: &[&str]) -> bool {
+    let out = exit_output::<T>(args);
+    assert_eq!(out.exit_code, EXIT_USAGE, "{args:?}");
+    return serde_json::from_str::<JsonError>(&out.stderr).is_ok();
+}
+
+fn assert_hint<T: Parser + Debug>(args: &[&str], command: &str) {
+    let out = exit_output::<T>(args);
+    let hint = format!("Run '{command} --help' for details.");
+    assert!(out.stderr.contains(&hint), "{args:?}: {}", out.stderr);
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "envdemo")]
+struct EnvCli {
+    #[arg(long, global = true, env = "CARGO_MANIFEST_DIR")]
+    root_dir: Option<String>,
+
+    #[command(subcommand)]
+    command: EnvCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCommand {
+    Group {
+        #[arg(long, env = "CARGO_MANIFEST_DIR")]
+        group_dir: Option<String>,
+
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[test]
+fn help_names_environment_variables_without_their_values() {
+    let value = env::var("CARGO_MANIFEST_DIR").expect("set by the test runner");
+
+    for args in [
+        &["envdemo", "--help"][..],
+        &["envdemo"],
+        &["envdemo", "group", "--help"],
+        &["envdemo", "group"],
+        &["envdemo", "group", "show", "--help"],
+        &["envdemo", "help", "group"],
+    ] {
+        let help = exit_output::<EnvCli>(args).stdout;
+        assert!(
+            help.contains("[env: CARGO_MANIFEST_DIR]"),
+            "{args:?}: {help}"
+        );
+        assert!(!help.contains(&value), "{args:?}: {help}");
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "wrap")]
+struct WrapCli {
+    #[arg(long, global = true)]
+    retries: Option<u32>,
+
+    #[command(subcommand)]
+    command: WrapCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum WrapCommand {
+    Exec {
+        #[arg(long)]
+        json: bool,
+
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    Relay {
+        #[arg(long)]
+        json: bool,
+
+        #[arg(allow_hyphen_values = true, num_args = 1..)]
+        argv: Vec<String>,
+    },
+    #[command(allow_missing_positional = true)]
+    Run {
+        #[arg(long)]
+        json: bool,
+
+        target: Option<String>,
+
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
+    #[expect(dead_code, reason = "only the parse outcome is checked")]
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "plug")]
+struct PluginCli {
+    #[arg(long)]
+    json: bool,
+
+    #[arg(long)]
+    retries: Option<u32>,
+
+    #[command(subcommand)]
+    command: PluginCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    #[expect(dead_code, reason = "only the parse outcome is checked")]
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+#[test]
+fn json_flag_of_a_wrapped_command_keeps_errors_human() {
+    for args in [
+        &["wrap", "exec", "--retries", "many", "tool", "--json"][..],
+        &["wrap", "exec", "--retries", "many", "tool", "-v", "--json"],
+        &["wrap", "relay", "--retries", "many", "tool", "--json"],
+        &["wrap", "relay", "--retries", "many", "--quiet", "--json"],
+        &["wrap", "run", "--retries", "many", "tool", "--json"],
+    ] {
+        assert!(!reports_json::<WrapCli>(args), "{args:?}");
+    }
+    assert!(!reports_json::<PluginCli>(&[
+        "plug",
+        "--retries",
+        "many",
+        "tool",
+        "--json"
+    ]));
+
+    assert!(reports_json::<WrapCli>(&[
+        "wrap",
+        "exec",
+        "--json",
+        "--retries",
+        "many",
+        "tool"
+    ]));
+    assert!(reports_json::<PluginCli>(&[
+        "plug",
+        "--json",
+        "--retries",
+        "many",
+        "tool"
+    ]));
+}
+
+#[test]
+fn json_flag_that_the_reached_command_does_not_define_is_ignored() {
+    assert!(!reports_json::<DriftCli>(&["drift", "first", "--json"]));
+    assert!(!reports_json::<WrapCli>(&["wrap", "--json", "exec"]));
+}
+
+#[test]
+fn json_flag_with_an_attached_boolean_follows_that_value() {
+    assert!(reports_json::<DemoCli>(&["demo", "inspect", "--json=true"]));
+    assert!(!reports_json::<DemoCli>(&[
+        "demo",
+        "inspect",
+        "--json",
+        "--json=false"
+    ]));
+}
+
+#[test]
+fn json_flag_after_an_unknown_flag_still_counts() {
+    assert!(reports_json::<DemoCli>(&[
+        "demo", "inspect", "--bogus", "--json"
+    ]));
+    assert!(reports_json::<WrapCli>(&[
+        "wrap", "--bogus", "exec", "--json"
+    ]));
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Format {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "fmt")]
+struct FormatCli {
+    #[arg(
+        short = 'o',
+        long,
+        global = true,
+        value_enum,
+        ignore_case = true,
+        default_value = "table"
+    )]
+    format: Format,
+
+    #[command(subcommand)]
+    command: FormatCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum FormatCommand {
+    Show { id: String },
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "export")]
+struct ExportCli {
+    #[arg(long, default_value = "json")]
+    format: String,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "convert")]
+struct ConvertCli {
+    #[arg(long)]
+    json: bool,
+
+    #[arg(long, value_parser = ["yaml", "toml"])]
+    format: Option<String>,
+}
+
+#[test]
+fn format_flag_selects_json_errors_by_its_last_value() {
+    for spelling in [
+        &["--format", "json"][..],
+        &["--format=json"],
+        &["--format=JSON"],
+        &["-o", "json"],
+        &["-ojson"],
+        &["-o=json"],
+        &["--format", "table", "--format", "json"],
+    ] {
+        let args = [&["fmt", "show"][..], spelling].concat();
+        assert!(reports_json::<FormatCli>(&args), "{args:?}");
+    }
+    for spelling in [
+        &["--format", "table"][..],
+        &["--format", "json", "--format", "table"],
+    ] {
+        let args = [&["fmt", "show"][..], spelling].concat();
+        assert!(!reports_json::<FormatCli>(&args), "{args:?}");
+    }
+
+    assert!(reports_json::<ExportCli>(&["export", "--bogus"]));
+    assert!(!reports_json::<ExportCli>(&[
+        "export", "--format", "table", "--bogus"
+    ]));
+    assert!(reports_json::<ConvertCli>(&[
+        "convert", "--json", "--format", "toml", "--bogus"
+    ]));
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "envfmt")]
+struct EnvFormatCli {
+    #[command(subcommand)]
+    command: EnvFormatCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvFormatCommand {
+    Report {
+        #[arg(long, env = "ENCORE_TEST_FORMAT", default_value = "table")]
+        format: String,
+    },
+    Enabled {
+        #[arg(long, env = "ENCORE_TEST_JSON_ON")]
+        json: bool,
+    },
+    Disabled {
+        #[arg(long, env = "ENCORE_TEST_JSON_OFF")]
+        json: bool,
+    },
+}
+
+#[test]
+fn environment_selects_json_errors_when_the_command_line_does_not() {
+    if env::var_os("ENCORE_TEST_FORMAT").is_some() {
+        assert!(reports_json::<EnvFormatCli>(&[
+            "envfmt", "report", "--bogus"
+        ]));
+        assert!(!reports_json::<EnvFormatCli>(&[
+            "envfmt", "report", "--format", "table", "--bogus"
+        ]));
+        assert!(reports_json::<EnvFormatCli>(&[
+            "envfmt", "enabled", "--bogus"
+        ]));
+        assert!(!reports_json::<EnvFormatCli>(&[
+            "envfmt", "disabled", "--bogus"
+        ]));
+        return;
+    }
+
+    let child = Command::new(env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "environment_selects_json_errors_when_the_command_line_does_not",
+        ])
+        .env("ENCORE_TEST_FORMAT", "json")
+        .env("ENCORE_TEST_JSON_ON", "true")
+        .env("ENCORE_TEST_JSON_OFF", "false")
+        .output()
+        .expect("run test binary");
+    let report = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "many")]
+struct ManyValuesCli {
+    #[arg(long, num_args = 2)]
+    pair: Vec<String>,
+
+    #[arg(long, num_args = 1..)]
+    tags: Vec<String>,
+
+    #[arg(long, num_args = 0..=1)]
+    #[expect(clippy::option_option, reason = "clap's shape for an optional value")]
+    color: Option<Option<String>>,
+
+    #[arg(long, num_args = 0..=1, require_equals = true)]
+    #[expect(clippy::option_option, reason = "clap's shape for an optional value")]
+    pager: Option<Option<String>>,
+
+    #[command(subcommand)]
+    command: DemoCommand,
+}
+
+#[test]
+fn option_values_named_like_subcommands_keep_the_reported_command() {
+    for args in [
+        &["many", "--pair", "first", "inspect", "--bogus"][..],
+        &["many", "--tags", "first", "second", "inspect", "--bogus"],
+        &["many", "--color", "inspect", "--bogus"],
+    ] {
+        assert_hint::<ManyValuesCli>(args, "many");
+    }
+
+    assert_hint::<ManyValuesCli>(&["many", "--pager", "inspect", "--bogus"], "many inspect");
+    assert_hint::<ManyValuesCli>(
+        &["many", "--pair", "a", "b", "inspect", "--bogus"],
+        "many inspect",
+    );
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "solo", args_conflicts_with_subcommands = true)]
+struct ConflictCli {
+    title: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<DefaultRootSub>,
+}
+
+#[test]
+fn subcommand_after_an_optional_positional_gets_its_own_help_hint() {
+    assert_hint::<DefaultRootCli>(
+        &["note", "draft", "tag", "list", "--bogus"],
+        "note tag list",
+    );
+    assert_hint::<ConflictCli>(&["solo", "draft", "tag", "list", "--bogus"], "solo");
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "loud")]
+struct VerboseCli {
+    #[arg(long, global = true)]
+    verbose: bool,
+
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: DemoCommand,
+}
+
+#[test]
+fn group_invoked_with_only_a_flag_prints_its_help() {
+    for (bare, flagged) in [
+        (
+            &["/opt/bin/renamed"][..],
+            &["/opt/bin/renamed", "--verbose"][..],
+        ),
+        (&["loud", "config"], &["loud", "config", "--verbose"]),
+    ] {
+        let expected = exit_output::<VerboseCli>(bare);
+        let out = exit_output::<VerboseCli>(flagged);
+        assert_eq!(out, expected, "{flagged:?}");
+    }
+
+    let out = exit_output::<VerboseCli>(&["loud", "config", "--verbose", "--json"]);
+    assert!(out.stdout.is_empty());
+    let parsed: JsonError = serde_json::from_str(&out.stderr).expect("valid json error");
+    assert_eq!(parsed.error.code, "missing_subcommand");
+    assert_eq!(
+        parsed.error.hint.as_deref(),
+        Some("Run 'loud config --help' for details.")
+    );
 }

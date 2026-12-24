@@ -2,14 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
+use std::path::Path;
 
 use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, Command, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::version::VersionInfo;
 
 /// Clean success exit code.
 pub const EXIT_OK: i32 = 0;
@@ -26,12 +30,23 @@ pub const EXIT_SIGINT: i32 = 130;
 /// Process terminated by `SIGPIPE` (`128 + 13`).
 pub const EXIT_SIGPIPE: i32 = 141;
 
+/// JSON error code for a command line that could not be parsed or validated.
+pub const CODE_INVALID_ARGUMENT: &str = "invalid_argument";
+
+/// JSON error code for a command group invoked without a subcommand.
+pub const CODE_MISSING_SUBCOMMAND: &str = "missing_subcommand";
+
+/// JSON error code for a failure inside the program itself.
+pub const CODE_INTERNAL_ERROR: &str = "internal_error";
+
 /// Options controlling how [`prepare_with`] normalizes a [`Command`] tree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrepareOptions {
     /// When `true`, the root command keeps `subcommand_required(false)` and
     /// `arg_required_else_help(false)` so bare invocation can run a default action.
     pub default_action_root: bool,
+    /// Version of the root command, which adds `-V` and `--version` to it.
+    pub version: Option<VersionInfo>,
 }
 
 impl PrepareOptions {
@@ -40,6 +55,7 @@ impl PrepareOptions {
     pub const fn new() -> Self {
         return Self {
             default_action_root: false,
+            version: None,
         };
     }
 
@@ -49,6 +65,13 @@ impl PrepareOptions {
         self.default_action_root = enabled;
         return self;
     }
+
+    /// Sets the version information printed for `--version`, as text or JSON.
+    #[must_use]
+    pub fn version(mut self, info: VersionInfo) -> Self {
+        self.version = Some(info);
+        return self;
+    }
 }
 
 /// Normalizes a Clap [`Command`] tree for consistent `--help` and error boundaries.
@@ -56,7 +79,8 @@ impl PrepareOptions {
 /// Recursively disables Clap's default `-h` help binding so `-h` stays free everywhere,
 /// attaches a global `--help` flag, configures parent groups with subcommands to show
 /// group help on bare invocation, and sets leaf commands to emit concise usage errors
-/// instead of full help when arguments are missing.
+/// instead of full help when arguments are missing. Help names the environment
+/// variable behind an argument but never shows its value.
 #[must_use]
 pub fn prepare(cmd: Command) -> Command {
     return prepare_with(cmd, PrepareOptions::default());
@@ -65,10 +89,10 @@ pub fn prepare(cmd: Command) -> Command {
 /// Normalizes a Clap [`Command`] tree with explicit [`PrepareOptions`].
 #[must_use]
 pub fn prepare_with(cmd: Command, opts: PrepareOptions) -> Command {
-    return prepare_node(cmd, true, opts);
+    return prepare_node(cmd, true, &opts);
 }
 
-fn prepare_node(cmd: Command, is_root: bool, opts: PrepareOptions) -> Command {
+fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
     let has_subcommands = cmd.has_subcommands();
     let mut cmd = cmd.disable_help_flag(true);
 
@@ -99,9 +123,14 @@ fn prepare_node(cmd: Command, is_root: bool, opts: PrepareOptions) -> Command {
                     .help("Show help"),
             );
         }
+        if let Some(info) = &opts.version {
+            cmd = cmd.version(info.to_string());
+        }
     }
 
-    return cmd;
+    return cmd.mut_args(|arg| {
+        return arg.hide_env_values(true);
+    });
 }
 
 /// Structural invariant violations detected across a [`Command`] tree.
@@ -325,9 +354,11 @@ where
     S: Into<OsString>,
 {
     let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+    let version = opts.version.clone();
     let cmd = prepare_with(T::command(), opts);
 
     let mut built = cmd.clone();
+    set_bin_name_like_clap(&mut built, &args);
     built.build();
     let scan = scan_command_args(&built, &args);
 
@@ -339,186 +370,531 @@ where
         });
     }
 
-    let json_mode = scan.json_mode;
+    let parsed = cmd.try_get_matches_from(&args).and_then(|matches| {
+        return T::from_arg_matches(&matches);
+    });
+    return match parsed {
+        Ok(parsed) => ParseOutcome::Parsed(parsed),
+        Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
+    };
+}
 
-    match cmd.clone().try_get_matches_from(&args) {
-        Ok(matches) => match T::from_arg_matches(&matches) {
-            Ok(parsed) => {
-                return ParseOutcome::Parsed(parsed);
-            }
-            Err(err) => {
-                return ParseOutcome::Exit(format_clap_error(&cmd, &scan, &err, json_mode));
-            }
-        },
-        Err(err) => {
-            return ParseOutcome::Exit(format_clap_error(&cmd, &scan, &err, json_mode));
-        }
+// Help that encore renders itself must name the binary the way clap would.
+fn set_bin_name_like_clap(cmd: &mut Command, args: &[OsString]) {
+    if cmd.get_bin_name().is_some() || cmd.is_no_binary_name_set() {
+        return;
+    }
+    let binary = args.first().and_then(|path| {
+        return Path::new(path).file_name().and_then(OsStr::to_str);
+    });
+    if let Some(name) = binary {
+        cmd.set_bin_name(name);
     }
 }
 
 struct CommandScan<'cmd> {
     cmd_path: String,
+    root_cmd: &'cmd Command,
     leaf_cmd: &'cmd Command,
+    version_cmd: Option<&'cmd Command>,
     help_subcommand_output: Option<String>,
     json_mode: bool,
 }
 
-#[derive(Default)]
-struct PendingOption {
-    remaining: usize,
-    allow_hyphen_values: bool,
-    allow_negative_numbers: bool,
+#[derive(Clone, Copy)]
+enum Expecting<'cmd> {
+    Nothing,
+    OptionValues { arg: &'cmd Arg, remaining: usize },
+    PositionalValues(&'cmd Arg),
 }
 
-impl PendingOption {
-    fn consumes(&self, token: &OsString) -> bool {
-        if self.remaining == 0 {
-            return false;
-        }
-        if let Some(text) = token.to_str() {
-            if !text.starts_with('-') || text == "-" {
-                return true;
+#[derive(Clone, Copy)]
+struct HelpRequest<'cmd> {
+    parent: &'cmd Command,
+    command: &'cmd Command,
+    target: Option<&'cmd Command>,
+}
+
+// Mirrors the state of clap's parse loop, but carries on past errors so that a
+// later `--json` is still seen.
+struct Scanner<'cmd> {
+    current: &'cmd Command,
+    path: Vec<String>,
+    expecting: Expecting<'cmd>,
+    position: usize,
+    valid_arg_found: bool,
+    descending: bool,
+    help: Option<HelpRequest<'cmd>>,
+    help_output: Option<String>,
+    version_cmd: Option<&'cmd Command>,
+    json_flag: Option<bool>,
+}
+
+impl<'cmd> Scanner<'cmd> {
+    fn new(root: &'cmd Command) -> Self {
+        return Self {
+            current: root,
+            path: vec![root.get_name().to_owned()],
+            expecting: Expecting::Nothing,
+            position: 1,
+            valid_arg_found: false,
+            descending: true,
+            help: None,
+            help_output: None,
+            version_cmd: None,
+            json_flag: None,
+        };
+    }
+
+    fn step(&mut self, token: &OsStr, next: Option<&OsStr>) -> ControlFlow<()> {
+        let may_be_subcommand = matches!(self.expecting, Expecting::Nothing)
+            || self.current.is_subcommand_precedence_over_arg_set();
+        if self.help.is_none() && self.descending && may_be_subcommand {
+            if let Some(sub) = token.to_str().and_then(|name| {
+                return self.matching_subcommand(name);
+            }) {
+                self.enter(sub);
+                return ControlFlow::Continue(());
             }
-            if self.allow_hyphen_values {
-                return true;
-            }
-            return self.allow_negative_numbers && looks_like_negative_number(text);
         }
 
-        if !token.as_encoded_bytes().starts_with(b"-") {
+        let text = token.to_string_lossy();
+        let takes_hyphen = self
+            .pending_arg()
+            .is_some_and(Arg::is_allow_hyphen_values_set);
+
+        if text == "--" {
+            if !takes_hyphen {
+                return ControlFlow::Break(());
+            }
+        } else if let Some(body) = text.strip_prefix("--") {
+            if !takes_hyphen && self.long_flag(body) {
+                return ControlFlow::Continue(());
+            }
+        } else if let Some(body) = text.strip_prefix('-') {
+            if !body.is_empty() && !self.is_hyphen_value(body) {
+                self.short_flags(body);
+                return ControlFlow::Continue(());
+            }
+        }
+
+        return self.value(token, next);
+    }
+
+    fn flag_cmd(&self) -> &'cmd Command {
+        return self.help.map_or(self.current, |help| {
+            return help.parent;
+        });
+    }
+
+    fn pending_arg(&self) -> Option<&'cmd Arg> {
+        return match self.expecting {
+            Expecting::Nothing => None,
+            Expecting::OptionValues { arg, .. } | Expecting::PositionalValues(arg) => Some(arg),
+        };
+    }
+
+    fn matching_subcommand(&self, name: &str) -> Option<&'cmd Command> {
+        if self.current.is_args_conflicts_with_subcommands_set() && self.valid_arg_found {
+            return None;
+        }
+        return find_subcommand(self.current, name);
+    }
+
+    fn enter(&mut self, sub: &'cmd Command) {
+        self.path.push(sub.get_name().to_owned());
+        if sub.get_name() == "help" && !self.current.is_disable_help_subcommand_set() {
+            self.help = Some(HelpRequest {
+                parent: self.current,
+                command: sub,
+                target: None,
+            });
+        }
+        self.current = sub;
+        self.expecting = Expecting::Nothing;
+        self.position = 1;
+        self.valid_arg_found = false;
+    }
+
+    // Returns `false` when clap would read the token as a value instead.
+    fn long_flag(&mut self, body: &str) -> bool {
+        if body == "help" {
+            self.render_help_request();
+        }
+
+        let (name, attached) = match body.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (body, None),
+        };
+
+        if let Some(arg) = find_long_arg(self.flag_cmd(), name) {
+            self.see_flag(arg, attached);
             return true;
         }
-        return self.allow_hyphen_values;
+
+        if self.help.is_none() && self.descending {
+            let flag_subcommand = self.current.get_subcommands().find(|sub| {
+                return sub.get_long_flag() == Some(name)
+                    || sub.get_all_long_flag_aliases().any(|alias| {
+                        return alias == name;
+                    });
+            });
+            if let Some(sub) = flag_subcommand {
+                self.enter(sub);
+                return true;
+            }
+        }
+
+        let positional_takes_it = find_positional(self.current, self.position)
+            .is_some_and(|arg| return arg.is_allow_hyphen_values_set() && !arg.is_last_set());
+        if positional_takes_it {
+            return false;
+        }
+
+        self.expecting = Expecting::Nothing;
+        return true;
+    }
+
+    fn render_help_request(&mut self) {
+        let Some(help) = self.help else {
+            return;
+        };
+        if self.help_output.is_some() || !self.descending {
+            return;
+        }
+
+        let mut target = help.target.unwrap_or(help.command).clone();
+        let mut rendered = target.render_help().to_string();
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        self.help_output = Some(rendered);
+    }
+
+    fn is_hyphen_value(&self, body: &str) -> bool {
+        let negative_number = is_number(body);
+        let taken_by_pending = self.pending_arg().is_some_and(|arg| {
+            return arg.is_allow_hyphen_values_set()
+                || (negative_number && arg.is_allow_negative_numbers_set());
+        });
+        if taken_by_pending {
+            return true;
+        }
+
+        let Some(arg) = find_positional(self.current, self.position) else {
+            return false;
+        };
+        if negative_number && arg.is_allow_negative_numbers_set() {
+            return true;
+        }
+        return arg.is_allow_hyphen_values_set()
+            && !arg.is_last_set()
+            && body.chars().any(|short| {
+                return find_short_arg(self.flag_cmd(), short).is_none();
+            });
+    }
+
+    fn short_flags(&mut self, body: &str) {
+        self.expecting = Expecting::Nothing;
+
+        let mut chars = body.chars();
+        while let Some(short) = chars.next() {
+            let Some(arg) = find_short_arg(self.flag_cmd(), short) else {
+                if self.help.is_none() && self.descending {
+                    let flag_subcommand = self.current.get_subcommands().find(|sub| {
+                        return sub.get_short_flag() == Some(short)
+                            || sub.get_all_short_flag_aliases().any(|alias| {
+                                return alias == short;
+                            });
+                    });
+                    if let Some(sub) = flag_subcommand {
+                        self.enter(sub);
+                    }
+                }
+                continue;
+            };
+
+            let rest = chars.as_str();
+            if max_values(arg) == 0 {
+                self.see_flag(arg, None);
+                continue;
+            }
+            if rest.is_empty() {
+                self.see_flag(arg, None);
+            } else if let Some(value) = rest.strip_prefix('=') {
+                self.see_flag(arg, Some(value));
+            } else if arg.is_require_equals_set() {
+                self.see_flag(arg, None);
+                if arg.get_num_args().is_some_and(|range| {
+                    return range.min_values() == 0;
+                }) {
+                    continue;
+                }
+            } else {
+                self.see_flag(arg, Some(rest));
+            }
+            return;
+        }
+    }
+
+    fn see_flag(&mut self, arg: &'cmd Arg, attached: Option<&str>) {
+        self.valid_arg_found = true;
+        if matches!(arg.get_action(), ArgAction::Version) {
+            let cmd = self.flag_cmd();
+            self.version_cmd.get_or_insert(cmd);
+        }
+        if arg.get_long() == Some("json") {
+            self.json_flag = Some(attached.is_none_or(is_truthy));
+        }
+        if let Some(value) = attached {
+            self.see_value(arg, value);
+        }
+
+        let remaining = max_values(arg);
+        self.expecting = if attached.is_none() && remaining > 0 && !arg.is_require_equals_set() {
+            Expecting::OptionValues { arg, remaining }
+        } else {
+            Expecting::Nothing
+        };
+    }
+
+    fn see_value(&mut self, arg: &Arg, value: &str) {
+        if is_json_format_arg(arg) {
+            self.json_flag = Some(value.eq_ignore_ascii_case("json"));
+        }
+    }
+
+    fn value(&mut self, token: &OsStr, next: Option<&OsStr>) -> ControlFlow<()> {
+        if let Expecting::OptionValues { arg, remaining } = self.expecting {
+            self.expecting = Expecting::Nothing;
+            if !is_terminator(arg, token) {
+                self.see_value(arg, &token.to_string_lossy());
+                if remaining > 1 {
+                    self.expecting = Expecting::OptionValues {
+                        arg,
+                        remaining: remaining - 1,
+                    };
+                }
+            }
+            return ControlFlow::Continue(());
+        }
+
+        if let Some(help) = self.help {
+            self.help_topic(help, token);
+            return ControlFlow::Continue(());
+        }
+
+        return self.positional_value(token, next);
+    }
+
+    fn help_topic(&mut self, help: HelpRequest<'cmd>, token: &OsStr) {
+        if !self.descending {
+            return;
+        }
+
+        let search_root = help.target.unwrap_or(help.parent);
+        let Some(sub) = token.to_str().and_then(|name| {
+            return find_subcommand(search_root, name);
+        }) else {
+            self.descending = false;
+            return;
+        };
+
+        self.help = Some(HelpRequest {
+            target: Some(sub),
+            ..help
+        });
+        self.current = sub;
+    }
+
+    fn positional_value(&mut self, token: &OsStr, next: Option<&OsStr>) -> ControlFlow<()> {
+        self.skip_to_last_positional(next);
+
+        let Some(arg) = find_positional(self.current, self.position) else {
+            if self.current.is_allow_external_subcommands_set() {
+                return ControlFlow::Break(());
+            }
+            self.descending = false;
+            self.expecting = Expecting::Nothing;
+            return ControlFlow::Continue(());
+        };
+
+        // A `last` positional is only reachable after `--`, where the scan stops.
+        if arg.is_last_set() {
+            self.expecting = Expecting::Nothing;
+            return ControlFlow::Continue(());
+        }
+
+        self.valid_arg_found = true;
+        let terminated = is_terminator(arg, token);
+        if !terminated && is_multiple(arg) {
+            self.expecting = Expecting::PositionalValues(arg);
+        } else {
+            self.expecting = Expecting::Nothing;
+            self.position += 1;
+        }
+
+        if arg.is_trailing_var_arg_set() {
+            return ControlFlow::Break(());
+        }
+        return ControlFlow::Continue(());
+    }
+
+    // Clap gives the current value to the last positional when the one before it
+    // cannot take it: `allow_missing_positional`, or `<src>... <dst>`.
+    fn skip_to_last_positional(&mut self, next: Option<&OsStr>) {
+        let count = self.current.get_positionals().count();
+        if self.position + 1 != count {
+            return;
+        }
+
+        let multiple_before_last = self.current.get_positionals().any(|arg| {
+            return is_multiple(arg) && arg.get_index() != Some(count);
+        }) && self
+            .current
+            .get_positionals()
+            .last()
+            .is_some_and(|arg| return !arg.is_last_set());
+        if !multiple_before_last && !self.current.is_allow_missing_positional_set() {
+            return;
+        }
+
+        let Some(arg) = find_positional(self.current, self.position) else {
+            return;
+        };
+        if arg.get_value_terminator().is_some() {
+            return;
+        }
+
+        let skip = next.is_none_or(|next| {
+            let text = next.to_string_lossy();
+            let is_flag = text.starts_with('-')
+                && text != "-"
+                && text != "--"
+                && !arg.is_allow_hyphen_values_set()
+                && !(arg.is_allow_negative_numbers_set()
+                    && text.strip_prefix('-').is_some_and(is_number));
+            return is_flag
+                || next.to_str().is_some_and(|name| {
+                    return self.matching_subcommand(name).is_some();
+                });
+        });
+        if skip {
+            self.position += 1;
+        }
     }
 }
 
 fn scan_command_args<'cmd>(built: &'cmd Command, args: &[OsString]) -> CommandScan<'cmd> {
-    let mut path_parts = vec![built.get_name().to_owned()];
-    let mut current = built;
-    let mut pending = PendingOption::default();
-    let mut descending = true;
-    let mut json_mode = false;
-    let mut help_parent: Option<&'cmd Command> = None;
-    let mut help_subcmd: Option<&'cmd Command> = None;
-    let mut help_target: Option<&'cmd Command> = None;
-    let mut help_subcommand_output: Option<String> = None;
+    let mut scanner = Scanner::new(built);
+    let binary_names = usize::from(!built.is_no_binary_name_set());
+    let mut tokens = args.iter().skip(binary_names).peekable();
 
-    for token in args.iter().skip(1) {
-        if pending.consumes(token) {
-            pending.remaining -= 1;
-            continue;
-        }
-        pending = PendingOption::default();
-
-        if token == "--" {
+    while let Some(token) = tokens.next() {
+        let next = tokens.peek().map(|next| return next.as_os_str());
+        if scanner.step(token, next).is_break() {
             break;
-        }
-
-        let Some(text) = token.to_str() else {
-            descending = false;
-            continue;
-        };
-
-        if text.starts_with('-') && text != "-" {
-            if text == "--json" {
-                json_mode = true;
-            }
-
-            if text == "--help" && help_subcommand_output.is_none() && descending {
-                if let Some(help_cmd) = help_subcmd {
-                    let mut target = help_target.unwrap_or(help_cmd).clone();
-                    let mut rendered = target.render_help().to_string();
-                    if !rendered.ends_with('\n') {
-                        rendered.push('\n');
-                    }
-                    help_subcommand_output = Some(rendered);
-                }
-            }
-
-            pending = consume_option_token(current, text);
-            continue;
-        }
-
-        if !descending {
-            continue;
-        }
-
-        if help_subcmd.is_some() {
-            let search_root = help_target.or(help_parent).unwrap_or(built);
-            if let Some(sub) = find_subcommand(search_root, text) {
-                help_target = Some(sub);
-                current = sub;
-            } else {
-                descending = false;
-            }
-            continue;
-        }
-
-        if let Some(sub) = find_subcommand(current, text) {
-            path_parts.push(sub.get_name().to_owned());
-            if sub.get_name() == "help" {
-                help_parent = Some(current);
-                help_subcmd = Some(sub);
-            }
-            current = sub;
-        } else {
-            descending = false;
         }
     }
 
+    let json_mode = scanner
+        .json_flag
+        .unwrap_or_else(|| return default_json_mode(scanner.flag_cmd()));
+
     return CommandScan {
-        cmd_path: path_parts.join(" "),
-        leaf_cmd: current,
-        help_subcommand_output,
+        cmd_path: scanner.path.join(" "),
+        root_cmd: built,
+        leaf_cmd: scanner.current,
+        version_cmd: scanner.version_cmd,
+        help_subcommand_output: scanner.help_output,
         json_mode,
     };
 }
 
-fn consume_option_token(cmd: &Command, text: &str) -> PendingOption {
-    if let Some(long_body) = text.strip_prefix("--") {
-        if long_body.contains('=') {
-            return PendingOption::default();
+// The JSON mode that the environment or default values of `cmd` select.
+fn default_json_mode(cmd: &Command) -> bool {
+    return cmd.get_arguments().any(|arg| {
+        let json_flag = arg.get_long() == Some("json");
+        if !json_flag && !is_json_format_arg(arg) {
+            return false;
         }
-        let Some(arg) = find_long_arg(cmd, long_body) else {
-            return PendingOption::default();
-        };
-        return pending_for_arg(arg);
-    }
 
-    let Some(short_body) = text.strip_prefix('-') else {
-        return PendingOption::default();
-    };
+        let from_env = arg.get_env().and_then(env::var_os);
+        let value: Option<&OsStr> = from_env.as_deref().or_else(|| {
+            return arg
+                .get_default_values()
+                .first()
+                .map(|value| return &**value);
+        });
 
-    let mut chars = short_body.chars();
-    while let Some(ch) = chars.next() {
-        let Some(arg) = find_short_arg(cmd, ch) else {
-            continue;
-        };
-        let pending = pending_for_arg(arg);
-        if pending.remaining > 0 {
-            if chars.as_str().is_empty() {
-                return pending;
+        return value.is_some_and(|value| {
+            let text = value.to_string_lossy();
+            if json_flag {
+                return is_truthy(&text);
             }
-            return PendingOption::default();
-        }
-    }
-
-    return PendingOption::default();
+            return text.eq_ignore_ascii_case("json");
+        });
+    });
 }
 
-fn pending_for_arg(arg: &Arg) -> PendingOption {
-    if !arg.get_action().takes_values() || arg.is_require_equals_set() {
-        return PendingOption::default();
+fn is_truthy(value: &str) -> bool {
+    return !["", "false", "f", "no", "n", "off", "0"]
+        .iter()
+        .any(|falsey| {
+            return value.eq_ignore_ascii_case(falsey);
+        });
+}
+
+fn is_json_format_arg(arg: &Arg) -> bool {
+    if arg.get_long() != Some("format") || max_values(arg) == 0 {
+        return false;
     }
-    let min_values = match arg.get_num_args() {
-        Some(range) => range.min_values(),
-        None => 1,
-    };
-    return PendingOption {
-        remaining: min_values,
-        allow_hyphen_values: arg.is_allow_hyphen_values_set(),
-        allow_negative_numbers: arg.is_allow_negative_numbers_set(),
-    };
+
+    let possible = arg.get_possible_values();
+    return possible.is_empty()
+        || possible.iter().any(|value| {
+            return value.matches("json", true);
+        });
+}
+
+fn max_values(arg: &Arg) -> usize {
+    return arg.get_num_args().map_or(1, |range| {
+        return range.max_values();
+    });
+}
+
+fn is_multiple(arg: &Arg) -> bool {
+    let multiple_values = arg.get_num_args().is_some_and(|range| {
+        return range.min_values() != range.max_values() || range.min_values() > 1;
+    });
+    return multiple_values || matches!(arg.get_action(), ArgAction::Append);
+}
+
+fn is_terminator(arg: &Arg, token: &OsStr) -> bool {
+    return arg.get_value_terminator().is_some_and(|terminator| {
+        return token == OsStr::new(terminator.as_str());
+    });
+}
+
+// Clap's own test for a negative number, applied to the text after `-`.
+fn is_number(text: &str) -> bool {
+    let mut seen_dot = false;
+    let mut exponent = None;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot && exponent.is_none() && index > 0 => seen_dot = true,
+            b'e' | b'E' if exponent.is_none() && index > 0 => exponent = Some(index),
+            _ => return false,
+        }
+    }
+    return !text.is_empty() && exponent.is_none_or(|index| return index + 1 != text.len());
+}
+
+fn find_positional(cmd: &Command, index: usize) -> Option<&Arg> {
+    return cmd.get_positionals().find(|arg| {
+        return arg.get_index() == Some(index);
+    });
 }
 
 fn find_long_arg<'cmd>(cmd: &'cmd Command, name: &str) -> Option<&'cmd Arg> {
@@ -530,17 +906,13 @@ fn find_long_arg<'cmd>(cmd: &'cmd Command, name: &str) -> Option<&'cmd Arg> {
     });
 }
 
-fn find_short_arg<'cmd>(cmd: &'cmd Command, short: char) -> Option<&'cmd Arg> {
+fn find_short_arg(cmd: &Command, short: char) -> Option<&Arg> {
     return cmd.get_arguments().find(|arg| {
         return arg.get_short() == Some(short)
             || arg.get_all_short_aliases().is_some_and(|aliases| {
                 return aliases.contains(&short);
             });
     });
-}
-
-fn looks_like_negative_number(text: &str) -> bool {
-    return text.starts_with('-') && text.parse::<f64>().is_ok();
 }
 
 fn find_subcommand<'cmd>(cmd: &'cmd Command, token: &str) -> Option<&'cmd Command> {
@@ -553,12 +925,14 @@ fn find_subcommand<'cmd>(cmd: &'cmd Command, token: &str) -> Option<&'cmd Comman
 }
 
 fn format_clap_error(
-    cmd: &Command,
     scan: &CommandScan<'_>,
     err: &clap::Error,
-    json_mode: bool,
+    version: Option<&VersionInfo>,
 ) -> ExitOutput {
     match err.kind() {
+        ErrorKind::DisplayVersion if scan.json_mode => {
+            return json_version_output(scan, version);
+        }
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
             let mut text = err.to_string();
             if !text.ends_with('\n') {
@@ -570,11 +944,15 @@ fn format_clap_error(
                 exit_code: EXIT_OK,
             };
         }
-        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-            if json_mode {
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand | ErrorKind::MissingSubcommand => {
+            if scan.json_mode {
                 let cmd_path = &scan.cmd_path;
                 let hint = format!("Run '{cmd_path} --help' for details.");
-                let payload = JsonError::with_hint("usage", "Missing required subcommand", hint);
+                let payload = JsonError::with_hint(
+                    CODE_MISSING_SUBCOMMAND,
+                    "Missing required subcommand",
+                    hint,
+                );
                 let json = payload.to_json_pretty_line();
                 return ExitOutput {
                     stdout: String::new(),
@@ -583,7 +961,12 @@ fn format_clap_error(
                 };
             }
 
-            let mut text = err.to_string();
+            // For `MissingSubcommand` clap's error is a message, not the group's help.
+            let mut text = if err.kind() == ErrorKind::MissingSubcommand {
+                scan.leaf_cmd.clone().render_help().to_string()
+            } else {
+                err.to_string()
+            };
             if !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -596,12 +979,12 @@ fn format_clap_error(
         _ => {
             let cmd_path = &scan.cmd_path;
             let mut leaf_cmd = scan.leaf_cmd.clone();
-            let bin_name = cmd.get_name();
+            let bin_name = scan.root_cmd.get_name();
             let hint = format!("Run '{cmd_path} --help' for details.");
             let message = extract_concise_message(err);
 
-            if json_mode {
-                let payload = JsonError::with_hint("usage", message, hint);
+            if scan.json_mode {
+                let payload = JsonError::with_hint(CODE_INVALID_ARGUMENT, message, hint);
                 let json = payload.to_json_pretty_line();
                 return ExitOutput {
                     stdout: String::new(),
@@ -623,6 +1006,43 @@ fn format_clap_error(
             };
         }
     }
+}
+
+fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) -> ExitOutput {
+    let version_of = |cmd: &Command| {
+        return cmd
+            .get_version()
+            .or_else(|| return cmd.get_long_version())
+            .map(str::to_owned);
+    };
+    let root_version = version_of(scan.root_cmd);
+    let reached = scan.version_cmd.unwrap_or(scan.leaf_cmd);
+
+    let own = version_of(reached).filter(|own| return root_version.as_ref() != Some(own));
+    let info = own.map_or_else(
+        || {
+            return version.cloned().unwrap_or_else(|| {
+                return VersionInfo::new(root_version.clone().unwrap_or_default());
+            });
+        },
+        VersionInfo::new,
+    );
+
+    return match serde_json::to_string_pretty(&info) {
+        Ok(mut stdout) => {
+            stdout.push('\n');
+            ExitOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: EXIT_OK,
+            }
+        }
+        Err(err) => ExitOutput {
+            stdout: String::new(),
+            stderr: JsonError::new(CODE_INTERNAL_ERROR, err.to_string()).to_json_pretty_line(),
+            exit_code: EXIT_ERROR,
+        },
+    };
 }
 
 fn extract_usage(err: &clap::Error) -> Option<String> {
@@ -664,7 +1084,7 @@ pub struct JsonError {
 /// Inner payload of [`JsonError`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonErrorDetail {
-    /// Stable `snake_case` error code (for example `usage`, `invalid_argument`, `not_found`).
+    /// Stable `snake_case` error code (for example `invalid_argument`, `missing_subcommand`, `not_found`).
     pub code: String,
     /// Human-readable description of the problem.
     pub message: String,
