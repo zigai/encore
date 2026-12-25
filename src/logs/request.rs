@@ -1,7 +1,6 @@
 //! Validating the flags of `logs` and carrying out what they ask for.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -362,13 +361,6 @@ fn grep(pattern: &str, ignore_case: bool) -> Result<regex::Regex, Error> {
         });
 }
 
-// `NO_COLOR` and `TERM=dumb` win over `CLICOLOR_FORCE`, which wins over the terminal.
-fn use_color(is_terminal: bool) -> bool {
-    let forced =
-        env::var_os("CLICOLOR_FORCE").is_some_and(|value| return !value.is_empty() && value != "0");
-    return color_enabled(true) && (forced || is_terminal);
-}
-
 fn run_view(view: &View, source: &Source, console: &mut Console<'_>) -> Result<(), Error> {
     let text = view.format == Format::Text;
     let wrap = (text && console.output_terminal && !view.no_wrap).then(|| {
@@ -382,7 +374,7 @@ fn run_view(view: &View, source: &Source, console: &mut Console<'_>) -> Result<(
             format: view.format,
             zone: view.zone.clone(),
             now: view.now,
-            color: text && use_color(console.output_terminal),
+            color: text && color_enabled(console.output_terminal),
             wrap,
             verbose: view.verbose,
             relative: view.relative,
