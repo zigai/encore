@@ -1,8 +1,14 @@
-//! The controlling terminal, streams for interfaces and terminal size per stream.
+//! The controlling terminal, streams for interfaces, terminal size per stream and
+//! notice of size changes.
 
 use std::fs::File;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use signal_hook::SigId;
+use signal_hook::low_level::{self, pipe};
 
 /// Where the streams of [`InterfaceStreams`] come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,4 +89,81 @@ pub fn window_size(stream: &impl AsFd) -> Option<(u16, u16)> {
     }
 
     return Some((size.ws_col, size.ws_row));
+}
+
+/// Reports changes of the terminal's size, which arrive as `SIGWINCH`.
+///
+/// Every watcher sees every change, and dropping a watcher ends its watching. Handlers
+/// that other code installed through `signal-hook`, or before the first watcher was
+/// created, keep running.
+#[derive(Debug)]
+pub struct ResizeWatcher {
+    // Gets a byte for every `SIGWINCH`.
+    changes: UnixStream,
+    id: SigId,
+}
+
+impl ResizeWatcher {
+    /// Starts watching.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] when the signal cannot be watched.
+    pub fn new() -> io::Result<Self> {
+        let (changes, sender) = UnixStream::pair()?;
+        changes.set_nonblocking(true)?;
+
+        let id = pipe::register(libc::SIGWINCH, sender)?;
+        return Ok(Self { changes, id });
+    }
+
+    /// Returns `true` if the size changed since the watcher was created or last
+    /// reported a change.
+    pub fn changed(&mut self) -> bool {
+        let mut buffer = [0_u8; 64];
+
+        let mut changed = false;
+        // Ends with `WouldBlock` once empty.
+        while matches!(self.changes.read(&mut buffer), Ok(1..)) {
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    /// Like [`ResizeWatcher::changed`], but waits up to `timeout` for a change.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+
+        loop {
+            if self.changed() {
+                return true;
+            }
+            let timeout_ms = match deadline {
+                None => -1,
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    libc::c_int::try_from(left.as_micros().div_ceil(1000))
+                        .unwrap_or(libc::c_int::MAX)
+                }
+            };
+            let mut poll = libc::pollfd {
+                fd: self.changes.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` points to one initialized `pollfd` whose descriptor `self`
+            // keeps open. An interrupted or failed call is followed by another look.
+            let _ = unsafe { libc::poll(&raw mut poll, 1, timeout_ms) };
+        }
+    }
+}
+
+impl Drop for ResizeWatcher {
+    fn drop(&mut self) {
+        low_level::unregister(self.id);
+    }
 }
