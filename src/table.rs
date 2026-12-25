@@ -501,7 +501,7 @@ fn cell_lines(text: &str, width: usize, overflow: Overflow) -> Vec<String> {
     return vec![truncate_with_ellipsis(text, width)];
 }
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let clusters = clusters(text);
     let total = |part: &[Cluster]| -> usize {
         return part.iter().map(|cluster| return cluster.width).sum();

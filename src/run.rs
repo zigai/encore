@@ -512,7 +512,7 @@ fn render_text(invocation: &Invocation, failure: &Failure, hint: Option<&str>) -
     let mut text = format!("{name} {}\n", escape_lines(&failure.message));
     if failure.usage {
         text.push('\n');
-        text.push_str(invocation.usage.trim_end());
+        text.push_str(invocation.usage().trim_end());
         text.push('\n');
     }
     if let Some(hint) = hint {

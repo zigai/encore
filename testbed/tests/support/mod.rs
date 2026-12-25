@@ -35,7 +35,8 @@ pub(crate) fn testbed(args: &[&str]) -> Command {
         .env_remove("PAGER")
         .env_remove("LINES")
         .env_remove("COLUMNS")
-        .env_remove("TESTBED_RUNTIME");
+        .env_remove("TESTBED_RUNTIME")
+        .env_remove("TESTBED_HELP");
     return command;
 }
 

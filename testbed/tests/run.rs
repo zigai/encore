@@ -317,7 +317,7 @@ fn a_failure_is_reported_on_stderr_with_its_code() {
         (
             &["--kind", "usage", "--message", "pick one"][..],
             2,
-            "testbed: pick one\n\nUsage: testbed fail [OPTIONS]\n\nRun 'testbed fail --help' for details.\n",
+            "testbed: pick one\n\nUsage: testbed fail [flags]\n\nRun 'testbed fail --help' for details.\n",
         ),
         (&["--kind", "pretty"][..], 1, "x the report\n  | detail\n"),
         (

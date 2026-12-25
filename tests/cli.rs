@@ -1164,3 +1164,58 @@ fn json_output_escapes_bidirectional_controls_without_changing_the_value() {
         );
     }
 }
+
+#[test]
+fn a_json_flag_that_takes_a_file_is_not_the_json_switch() {
+    let command = clap::Command::new("demo").arg(Arg::new("json").long("json"));
+
+    for args in [
+        &["demo", "--json", "out.json", "--bogus"][..],
+        &["demo", "--json=1", "--bogus"],
+    ] {
+        let ParseOutcome::Exit(out) = parse_command_from(command.clone(), args) else {
+            panic!("expected a usage error for {args:?}");
+        };
+        assert!(out.stderr.starts_with("demo: "), "{args:?}: {}", out.stderr);
+    }
+
+    let defaulted =
+        clap::Command::new("demo").arg(Arg::new("json").long("json").default_value("report.json"));
+    let ParseOutcome::Exit(out) = parse_command_from(defaulted, ["demo", "--bogus"]) else {
+        panic!("expected a usage error");
+    };
+    assert!(out.stderr.starts_with("demo: "), "{}", out.stderr);
+}
+
+#[test]
+fn a_long_flag_keeps_its_short_flag_outside_logs_and_hidden_commands() {
+    let switch = |long: &'static str| {
+        return Arg::new(long).long(long).action(ArgAction::SetTrue);
+    };
+    let command = |name: &'static str| return clap::Command::new(name);
+
+    let consistent = prepare(
+        command("app")
+            .subcommand(command("one").arg(switch("lines").short('l')))
+            .subcommand(command("logs").arg(switch("lines").short('n')))
+            .subcommand(command("old").hide(true).arg(switch("lines")))
+            .subcommand(command("two").arg(switch("lines").hide(true))),
+    );
+    assert_eq!(validate_command_tree(&consistent), Ok(()));
+
+    let inconsistent = prepare(
+        command("app")
+            .subcommand(command("one").arg(switch("all")))
+            .subcommand(command("two").arg(switch("all").short('a'))),
+    );
+    assert_eq!(
+        validate_command_tree(&inconsistent),
+        Err(vec![CommandTreeError::ShortFlagInconsistency {
+            long: "all".to_owned(),
+            command: "app one".to_owned(),
+            found: None,
+            expected: 'a',
+            expected_command: "app two".to_owned(),
+        }])
+    );
+}

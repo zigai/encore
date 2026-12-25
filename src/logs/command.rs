@@ -219,12 +219,6 @@ impl Layout {
             .short(self.short('n'))
             .allow_negative_numbers(true),
             switch("all", "Display all historical log lines without limit").short(self.short('a')),
-            Arg::new("help")
-                .long("help")
-                .action(ArgAction::Help)
-                // Reaches `path` and `clear`, which inherit no other help flag.
-                .global(true)
-                .help("Show help for this command"),
         ];
         return args
             .into_iter()

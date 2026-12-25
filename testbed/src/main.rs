@@ -7,12 +7,19 @@ mod completion;
 #[cfg(unix)]
 mod doctor;
 #[cfg(unix)]
+mod help;
+#[cfg(unix)]
 mod signals;
 
+#[cfg(unix)]
+use std::env;
 use std::process::ExitCode;
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    if env::var_os("TESTBED_HELP").is_some() {
+        return help::run();
+    }
     return commands::run();
 }
 

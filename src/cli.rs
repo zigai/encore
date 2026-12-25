@@ -1,5 +1,6 @@
 //! Clap command boundary preparation, tree validation, parsing, and JSON output helpers.
 
+use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -16,6 +17,7 @@ use thiserror::Error;
 
 #[cfg(feature = "completion")]
 use crate::completion::{self, Completion};
+use crate::help;
 use crate::term::escape_bidi;
 use crate::version::VersionInfo;
 
@@ -90,8 +92,10 @@ impl PrepareOptions {
 /// attaches a global `--help` flag, configures parent groups with subcommands to show
 /// group help on bare invocation, and sets leaf commands to emit concise usage errors
 /// instead of full help when arguments are missing. A group marked with
-/// [`Command::subcommand_negates_reqs`] also runs bare and keeps doing so. Help names
-/// the environment variable behind an argument but never shows its value.
+/// [`Command::subcommand_negates_reqs`] also runs bare and keeps doing so.
+///
+/// Parsing through this module renders help that never shows an environment value,
+/// unless the command sets its own help text or template.
 #[must_use]
 pub fn prepare(cmd: Command) -> Command {
     return prepare_with(cmd, PrepareOptions::default());
@@ -139,6 +143,9 @@ fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
                     .long("help")
                     .action(ArgAction::Help)
                     .global(true)
+                    .help_heading(None::<&str>)
+                    // Clap's generated `--version` sorts at 999.
+                    .display_order(1000)
                     .help("Show help"),
             );
         }
@@ -177,61 +184,133 @@ pub enum CommandTreeError {
         /// Command path where the conflicting concept appeared.
         second_command: String,
     },
+    /// A long flag does not have the same short flag everywhere.
+    #[error(
+        "'--{long}' has {} on '{command}' but '-{expected}' on '{expected_command}'",
+        .found.map_or_else(|| return "no short flag".to_owned(), |short| return format!("'-{short}'"))
+    )]
+    ShortFlagInconsistency {
+        /// The long flag without its dashes.
+        long: String,
+        /// Command path where the flag differs.
+        command: String,
+        /// The short flag it has there, if any.
+        found: Option<char>,
+        /// The short flag it has on `expected_command`.
+        expected: char,
+        /// Command path where the flag first has a short flag.
+        expected_command: String,
+    },
 }
 
-/// Validates a Clap [`Command`] tree for `-h`-for-help regressions and short-flag drift.
+/// Validates a Clap [`Command`] tree for `-h` bound to help and for short flags that
+/// drift or are missing on some commands.
+///
+/// Hidden items and the `tail` and `grep` letters under `logs` are exempt.
 ///
 /// # Errors
 ///
 /// Returns every [`CommandTreeError`] found across the root and all subcommands.
 pub fn validate_command_tree(cmd: &Command) -> Result<(), Vec<CommandTreeError>> {
-    let mut errors = Vec::new();
-    let mut seen_shorts: BTreeMap<char, (String, String)> = BTreeMap::new();
+    let mut walk = TreeWalk::default();
     let root_name = cmd.get_name().to_owned();
 
-    inspect_command_node(cmd, &root_name, &mut seen_shorts, &mut errors);
+    walk.inspect(cmd, &root_name, Scope::default());
+    walk.check_long_flags();
 
-    if errors.is_empty() {
+    if walk.errors.is_empty() {
         return Ok(());
     }
 
-    return Err(errors);
+    return Err(walk.errors);
 }
 
-fn inspect_command_node(
-    cmd: &Command,
-    path: &str,
-    seen_shorts: &mut BTreeMap<char, (String, String)>,
-    errors: &mut Vec<CommandTreeError>,
-) {
-    if !cmd.is_disable_help_flag_set() {
-        errors.push(CommandTreeError::ShortHelpBound {
-            command: path.to_owned(),
-        });
-    }
+// What the commands above a command decide about its short flags.
+#[derive(Clone, Copy, Default)]
+struct Scope {
+    in_logs: bool,
+    hidden: bool,
+}
 
-    for arg in cmd.get_arguments() {
-        let Some(short) = arg.get_short() else {
-            continue;
+#[derive(Default)]
+struct TreeWalk {
+    errors: Vec<CommandTreeError>,
+    // The first concept and command seen for each short flag.
+    shorts: BTreeMap<char, (String, String)>,
+    // The short flag and command of every use of each long flag.
+    longs: BTreeMap<String, Vec<(Option<char>, String)>>,
+}
+
+impl TreeWalk {
+    fn inspect(&mut self, cmd: &Command, path: &str, above: Scope) {
+        let scope = Scope {
+            in_logs: above.in_logs || cmd.get_name() == "logs",
+            hidden: above.hidden || cmd.is_hide_set(),
         };
 
-        if short == 'h'
-            && (matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort)
-                || arg.get_long() == Some("help"))
-        {
-            errors.push(CommandTreeError::ShortHelpBound {
+        if !cmd.is_disable_help_flag_set() {
+            self.errors.push(CommandTreeError::ShortHelpBound {
                 command: path.to_owned(),
             });
-            continue;
         }
 
+        for arg in cmd.get_arguments() {
+            let short = arg.get_short();
+
+            if short == Some('h')
+                && (matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort)
+                    || arg.get_long() == Some("help"))
+            {
+                self.errors.push(CommandTreeError::ShortHelpBound {
+                    command: path.to_owned(),
+                });
+                continue;
+            }
+
+            let logs_letter = scope.in_logs
+                && arg
+                    .get_long()
+                    .zip(short)
+                    .is_some_and(|(long, short)| return is_logs_flag(long, short));
+            let hidden = scope.hidden || arg.is_hide_set();
+
+            if logs_letter {
+                continue;
+            }
+            if let Some(short) = short.filter(|&short| return !hidden || short == 'h') {
+                self.check_short_flag(short, arg, path);
+            }
+
+            let generated = matches!(
+                arg.get_action(),
+                ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong | ArgAction::Version
+            ) || arg.get_long() == Some("help");
+
+            if let Some(long) = arg.get_long().filter(|_| return !hidden && !generated) {
+                self.longs
+                    .entry(long.to_owned())
+                    .or_default()
+                    .push((short, path.to_owned()));
+            }
+        }
+
+        for sub in cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            let child_path = format!("{path} {}", sub.get_name());
+            self.inspect(sub, &child_path, scope);
+        }
+    }
+
+    fn check_short_flag(&mut self, short: char, arg: &Arg, path: &str) {
         let concept = arg.get_long().unwrap_or_else(|| {
             return arg.get_id().as_str();
         });
 
-        if let Some((prev_concept, prev_command)) = seen_shorts.get(&short) {
+        if let Some((prev_concept, prev_command)) = self.shorts.get(&short) {
             if prev_concept != concept {
-                errors.push(CommandTreeError::ShortFlagDrift {
+                self.errors.push(CommandTreeError::ShortFlagDrift {
                     short,
                     first_concept: prev_concept.clone(),
                     first_command: prev_command.clone(),
@@ -240,17 +319,45 @@ fn inspect_command_node(
                 });
             }
         } else {
-            seen_shorts.insert(short, (concept.to_owned(), path.to_owned()));
+            self.shorts
+                .insert(short, (concept.to_owned(), path.to_owned()));
         }
     }
 
-    for sub in cmd.get_subcommands() {
-        if sub.get_name() == "help" {
-            continue;
+    fn check_long_flags(&mut self) {
+        for (long, uses) in &self.longs {
+            let Some((expected, expected_command)) = uses.iter().find_map(|(short, command)| {
+                return short.map(|short| return (short, command));
+            }) else {
+                continue;
+            };
+            for (found, command) in uses {
+                if *found != Some(expected) {
+                    self.errors.push(CommandTreeError::ShortFlagInconsistency {
+                        long: long.clone(),
+                        command: command.clone(),
+                        found: *found,
+                        expected,
+                        expected_command: expected_command.clone(),
+                    });
+                }
+            }
         }
-        let child_path = format!("{path} {}", sub.get_name());
-        inspect_command_node(sub, &child_path, seen_shorts, errors);
     }
+}
+
+// The `logs` namespace keeps the letters of `tail` and `grep`.
+fn is_logs_flag(long: &str, short: char) -> bool {
+    return matches!(
+        (long, short),
+        ("lines", 'n')
+            | ("level", 'l')
+            | ("since", 's')
+            | ("grep", 'g')
+            | ("ignore-case", 'i')
+            | ("component", 'c')
+            | ("watch", 'w')
+    );
 }
 
 /// Runs Clap's `debug_assert` and enforces [`validate_command_tree`] invariants.
@@ -422,7 +529,24 @@ pub(crate) struct Invocation {
     pub(crate) json: bool,
     pub(crate) app_name: String,
     pub(crate) command_path: String,
-    pub(crate) usage: String,
+    root: Command,
+    path: Vec<String>,
+}
+
+impl Invocation {
+    pub(crate) fn usage(&self) -> String {
+        let mut chain = vec![&self.root];
+
+        let mut current = &self.root;
+        for name in &self.path {
+            let Some(sub) = current.find_subcommand(name) else {
+                break;
+            };
+            chain.push(sub);
+            current = sub;
+        }
+        return help::usage(&chain);
+    }
 }
 
 pub(crate) fn parse_invocation<T>(
@@ -439,34 +563,41 @@ pub(crate) fn parse_invocation<T>(
     let mut built = cmd.clone();
     set_bin_name_like_clap(&mut built, args);
     built.build();
-    let mut scan = scan_command_args(&built, args);
+    let scan = scan_command_args(&built, args);
 
-    let invocation = Invocation {
-        json: scan.json_mode,
-        app_name: built.get_name().to_owned(),
-        command_path: scan.cmd_path.clone(),
-        usage: scan.leaf_cmd.clone().render_usage().to_string(),
-    };
+    let json = scan.json_mode;
+    let command_path = scan.cmd_path.clone();
+    let path: Vec<String> = scan
+        .commands
+        .iter()
+        .skip(1)
+        .map(|command| return command.get_name().to_owned())
+        .collect();
 
     #[cfg(feature = "completion")]
-    if let Some(output) = style.and_then(|style| {
+    let completed = style.and_then(|style| {
         return completion_output(&cmd, args, style, &scan, version.as_ref());
-    }) {
-        return (invocation, ParseOutcome::Exit(output));
-    }
+    });
+    #[cfg(not(feature = "completion"))]
+    let completed = None;
 
-    if let Some(help_text) = scan.help_subcommand_output.take() {
-        let outcome = ParseOutcome::Exit(ExitOutput {
-            stdout: help_text,
-            stderr: String::new(),
-            exit_code: EXIT_OK,
-        });
-        return (invocation, outcome);
-    }
+    let outcome = if let Some(output) = completed {
+        ParseOutcome::Exit(output)
+    } else if scan.asks_help_of_help_topic {
+        ParseOutcome::Exit(help_output(&scan.help_chain, EXIT_OK))
+    } else {
+        match cmd.try_get_matches_from(args).and_then(extract) {
+            Ok(parsed) => ParseOutcome::Parsed(parsed),
+            Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
+        }
+    };
 
-    let outcome = match cmd.try_get_matches_from(args).and_then(extract) {
-        Ok(parsed) => ParseOutcome::Parsed(parsed),
-        Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
+    let invocation = Invocation {
+        json,
+        app_name: built.get_name().to_owned(),
+        command_path,
+        root: built,
+        path,
     };
     return (invocation, outcome);
 }
@@ -514,6 +645,14 @@ fn completion_output(
     });
 }
 
+fn help_output(chain: &[&Command], exit_code: i32) -> ExitOutput {
+    return ExitOutput {
+        stdout: help::render(chain),
+        stderr: String::new(),
+        exit_code,
+    };
+}
+
 // Help that encore renders itself must name the binary the way clap would.
 fn set_bin_name_like_clap(cmd: &mut Command, args: &[OsString]) {
     if cmd.get_bin_name().is_some() || cmd.is_no_binary_name_set() {
@@ -532,7 +671,10 @@ struct CommandScan<'cmd> {
     root_cmd: &'cmd Command,
     leaf_cmd: &'cmd Command,
     version_cmd: Option<&'cmd Command>,
-    help_subcommand_output: Option<String>,
+    // Set when `--help` follows the `help` command, which Clap does not handle.
+    asks_help_of_help_topic: bool,
+    // The commands down to the one whose help was asked for.
+    help_chain: Vec<&'cmd Command>,
     json_mode: bool,
     // The commands the invocation passed through, the arguments given on the command
     // line, and the command line itself.
@@ -559,7 +701,6 @@ enum Expecting<'cmd> {
 #[derive(Clone, Copy)]
 struct HelpRequest<'cmd> {
     parent: &'cmd Command,
-    command: &'cmd Command,
     target: Option<&'cmd Command>,
 }
 
@@ -573,7 +714,11 @@ struct Scanner<'cmd> {
     valid_arg_found: bool,
     descending: bool,
     help: Option<HelpRequest<'cmd>>,
-    help_output: Option<String>,
+    // The commands to the parent of `help` and then the topics named after it.
+    topics: Vec<&'cmd Command>,
+    // The commands to the first one given a help flag.
+    flag_help: Option<Vec<&'cmd Command>>,
+    asks_help_of_help_topic: bool,
     version_cmd: Option<&'cmd Command>,
     json_flag: Option<bool>,
     commands: Vec<&'cmd Command>,
@@ -592,7 +737,9 @@ impl<'cmd> Scanner<'cmd> {
             valid_arg_found: false,
             descending: true,
             help: None,
-            help_output: None,
+            topics: Vec::new(),
+            flag_help: None,
+            asks_help_of_help_topic: false,
             version_cmd: None,
             json_flag: None,
             commands: vec![root],
@@ -662,9 +809,9 @@ impl<'cmd> Scanner<'cmd> {
         if sub.get_name() == "help" && !self.current.is_disable_help_subcommand_set() {
             self.help = Some(HelpRequest {
                 parent: self.current,
-                command: sub,
                 target: None,
             });
+            self.topics = self.commands.clone();
         }
         self.current = sub;
         self.commands.push(sub);
@@ -676,7 +823,7 @@ impl<'cmd> Scanner<'cmd> {
     // Returns `false` when clap would read the token as a value instead.
     fn long_flag(&mut self, body: &str) -> bool {
         if body == "help" {
-            self.render_help_request();
+            self.request_help_of_help_topic();
         }
 
         let (name, attached) = match body.split_once('=') {
@@ -712,21 +859,24 @@ impl<'cmd> Scanner<'cmd> {
         return true;
     }
 
-    fn render_help_request(&mut self) {
+    fn request_help_of_help_topic(&mut self) {
+        if self.help.is_some() && self.descending {
+            self.asks_help_of_help_topic = true;
+        }
+    }
+
+    // What `--help` after `help` describes: the topic, or `help` itself without one.
+    fn help_chain(&self) -> Vec<&'cmd Command> {
         let Some(help) = self.help else {
-            return;
+            return self
+                .flag_help
+                .clone()
+                .unwrap_or_else(|| return self.commands.clone());
         };
-
-        if self.help_output.is_some() || !self.descending {
-            return;
+        if help.target.is_none() && self.asks_help_of_help_topic {
+            return self.commands.clone();
         }
-
-        let mut target = help.target.unwrap_or(help.command).clone();
-        let mut rendered = target.render_help().to_string();
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        self.help_output = Some(rendered);
+        return self.topics.clone();
     }
 
     fn is_hyphen_value(&self, body: &str) -> bool {
@@ -808,7 +958,15 @@ impl<'cmd> Scanner<'cmd> {
             let cmd = self.flag_cmd();
             self.version_cmd.get_or_insert(cmd);
         }
-        if arg.get_long() == Some("json") {
+
+        if matches!(
+            arg.get_action(),
+            ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong
+        ) && self.flag_help.is_none()
+        {
+            self.flag_help = Some(self.commands.clone());
+        }
+        if is_json_switch(arg) {
             self.json_flag = Some(attached.is_none_or(is_truthy));
         }
         if let Some(value) = attached {
@@ -873,6 +1031,7 @@ impl<'cmd> Scanner<'cmd> {
             target: Some(sub),
             ..help
         });
+        self.topics.push(sub);
         self.current = sub;
     }
 
@@ -973,6 +1132,7 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
         }
     }
 
+    let help_chain = scanner.help_chain();
     let json_mode = scanner
         .json_flag
         .unwrap_or_else(|| return default_json_mode(scanner.flag_cmd()));
@@ -982,7 +1142,8 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
         root_cmd: built,
         leaf_cmd: scanner.current,
         version_cmd: scanner.version_cmd,
-        help_subcommand_output: scanner.help_output,
+        asks_help_of_help_topic: scanner.asks_help_of_help_topic,
+        help_chain,
         json_mode,
         commands: scanner.commands,
         seen: scanner.seen,
@@ -995,7 +1156,7 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
 // The JSON mode that the environment or default values of `cmd` select.
 fn default_json_mode(cmd: &Command) -> bool {
     return cmd.get_arguments().any(|arg| {
-        let json_flag = arg.get_long() == Some("json");
+        let json_flag = is_json_switch(arg);
 
         if !json_flag && !is_json_format_arg(arg) {
             return false;
@@ -1026,6 +1187,14 @@ fn is_truthy(value: &str) -> bool {
         .any(|falsey| {
             return value.eq_ignore_ascii_case(falsey);
         });
+}
+
+// `--json` alone or with an optional boolean, not a `--json <file>`.
+fn is_json_switch(arg: &Arg) -> bool {
+    return arg.get_long() == Some("json")
+        && (max_values(arg) == 0
+            || !arg.get_action().takes_values()
+            || arg.get_value_parser().type_id() == TypeId::of::<bool>());
 }
 
 fn is_json_format_arg(arg: &Arg) -> bool {
@@ -1117,7 +1286,8 @@ fn format_clap_error(
         ErrorKind::DisplayVersion if scan.json_mode => {
             return json_version_output(scan, version);
         }
-        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+        ErrorKind::DisplayHelp => return help_output(&scan.help_chain, EXIT_OK),
+        ErrorKind::DisplayVersion => {
             let mut text = err.to_string();
             if !text.ends_with('\n') {
                 text.push('\n');
@@ -1145,29 +1315,14 @@ fn format_clap_error(
                 };
             }
 
-            // For `MissingSubcommand` clap's error is a message, not the group's help.
-            let mut text = if err.kind() == ErrorKind::MissingSubcommand {
-                scan.leaf_cmd.clone().render_help().to_string()
-            } else {
-                err.to_string()
-            };
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            return ExitOutput {
-                stdout: text,
-                stderr: String::new(),
-                exit_code: EXIT_USAGE,
-            };
+            return help_output(&scan.commands, EXIT_USAGE);
         }
         _ => {
             let cmd_path = &scan.cmd_path;
-            let mut leaf_cmd = scan.leaf_cmd.clone();
             let bin_name = scan.root_cmd.get_name();
             let hint = format!("Run '{cmd_path} --help' for details.");
-            let env_message = rejected_env_message(scan, err);
-            let from_env = env_message.is_some();
-            let message = env_message.unwrap_or_else(|| return extract_concise_message(err));
+            let message = rejected_env_message(scan, err)
+                .unwrap_or_else(|| return extract_concise_message(err));
 
             if scan.json_mode {
                 let payload = JsonError::with_hint(CODE_INVALID_ARGUMENT, message, hint);
@@ -1179,12 +1334,7 @@ fn format_clap_error(
                 };
             }
 
-            let usage = extract_usage(err)
-                .filter(|_| return !from_env)
-                .unwrap_or_else(|| {
-                    return leaf_cmd.render_usage().to_string();
-                });
-            let usage = usage.trim();
+            let usage = help::usage(&scan.commands);
             let stderr = format!("{bin_name}: {message}\n\n{usage}\n\n{hint}\n");
 
             return ExitOutput {
@@ -1324,20 +1474,6 @@ fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) ->
             exit_code: EXIT_ERROR,
         },
     };
-}
-
-fn extract_usage(err: &clap::Error) -> Option<String> {
-    for (kind, value) in err.context() {
-        if kind == ContextKind::Usage {
-            let text = value.to_string();
-            let trimmed = text.trim();
-
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    return None;
 }
 
 fn extract_concise_message(err: &clap::Error) -> String {

@@ -9,23 +9,22 @@
 //!     .assert();
 //! ```
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::iter;
 use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
+use clap::{Arg, ArgAction, Command};
 
 use crate::cli::{
     CODE_INVALID_ARGUMENT, CODE_MISSING_SUBCOMMAND, CommandTreeError, EXIT_OK, EXIT_USAGE,
-    ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_from_with, prepare_with,
+    ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_command_from_with, prepare_with,
     validate_command_tree,
 };
 #[cfg(feature = "completion")]
 use crate::completion;
+use crate::width::escape_sequence_len;
 
 const UNKNOWN_FLAG: &str = "--encore-nonexistent-flag";
 const HEADING_THRESHOLD: usize = 20;
@@ -70,6 +69,8 @@ pub enum Rule {
     CommandHeading,
     /// Commands and flags have a description starting with a capital letter.
     Description,
+    /// Help lists `--help` last in its section, with `--version` right before it.
+    HelpLayout,
     /// Help shows no default that carries no information.
     RedundantDefault,
     /// A switch does not list `true` and `false` as its values.
@@ -232,7 +233,6 @@ impl<F: Fn() -> Command> Contract<F> {
 
         let mut report = Report::default();
         check_command_tree(&prepared, &mut report);
-        check_short_flag_consistency(&nodes, &mut report);
         let has_top_level_doctor = prepared.find_subcommand("doctor").is_some();
         let host = HostPaths::detect();
 
@@ -242,7 +242,7 @@ impl<F: Fn() -> Command> Contract<F> {
             check_descriptions(node, &mut report);
             check_values(node, &host, &mut report);
             self.check_listing(node, &mut report);
-            self.check_help(node, &mut report);
+            self.check_help(node, &host, &mut report);
             if !self.skip_version {
                 self.check_version(node, &mut report);
             }
@@ -293,8 +293,7 @@ impl<F: Fn() -> Command> Contract<F> {
         args.extend(node.path.iter().map(OsString::from));
         args.extend(extra.iter().map(OsString::from));
 
-        PROBE_COMMAND.set(Some(command));
-        return match parse_from_with::<Matches, _, _>(args, self.probe_options()) {
+        return match parse_command_from_with(command, args, self.probe_options()) {
             ParseOutcome::Parsed(_) => Probe::Parsed,
             ParseOutcome::Exit(output) => Probe::Exit(output),
         };
@@ -340,13 +339,16 @@ impl<F: Fn() -> Command> Contract<F> {
         }
     }
 
-    fn check_help(&self, node: &Node<'_>, report: &mut Report) {
+    fn check_help(&self, node: &Node<'_>, host: &HostPaths, report: &mut Report) {
         let label = &node.label;
         match self.probe(node, &["--help"]) {
             Probe::Exit(output)
                 if output.exit_code == EXIT_OK
                     && !output.stdout.trim().is_empty()
-                    && output.stderr.is_empty() => {}
+                    && output.stderr.is_empty() =>
+            {
+                check_rendered(node, &plain_text(&output.stdout), host, report);
+            }
             outcome => report.add(
                 label,
                 Rule::HelpOutput,
@@ -426,8 +428,6 @@ impl<F: Fn() -> Command> Contract<F> {
         }
     }
 
-    // Clap renders the short help for a bare group and the long one for `--help`,
-    // so the two are compared by the commands they list.
     fn check_bare_group(&self, node: &Node<'_>, report: &mut Report) {
         if !self.is_bare_group(node) {
             return;
@@ -453,8 +453,12 @@ impl<F: Fn() -> Command> Contract<F> {
             return;
         }
 
-        let words: Vec<&str> = output
-            .stdout
+        let help = match self.probe(node, &["--help"]) {
+            Probe::Exit(help) => help.stdout,
+            Probe::Parsed => String::new(),
+        };
+        let shown = plain_text(&output.stdout);
+        let words: Vec<&str> = shown
             .split(|c: char| return c.is_whitespace() || c == ',')
             .collect();
         let missing: Vec<&str> = node
@@ -465,12 +469,12 @@ impl<F: Fn() -> Command> Contract<F> {
             .filter(|name| return !words.contains(name))
             .collect();
 
-        if !output.stderr.is_empty() || output.stdout.is_empty() || !missing.is_empty() {
+        if !output.stderr.is_empty() || output.stdout != help || !missing.is_empty() {
             report.add(
                 label,
                 Rule::BareGroup,
                 format!(
-                    "bare '{label}' must print the group help on stdout only, listing every command (missing: {}); fix override_help or help_template",
+                    "bare '{label}' must print the same text as '{label} --help' on stdout only, listing every command (missing: {}); fix override_help or help_template",
                     missing.join(", ")
                 ),
             );
@@ -552,38 +556,6 @@ impl<F: Fn() -> Command> Contract<F> {
         }
     }
 }
-
-thread_local! {
-    static PROBE_COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
-}
-
-// `parse_from_with` takes its command from a type, so a runtime command is handed
-// over through `PROBE_COMMAND`.
-struct Matches;
-
-impl CommandFactory for Matches {
-    fn command() -> Command {
-        return PROBE_COMMAND
-            .take()
-            .unwrap_or_else(|| return Command::new(""));
-    }
-
-    fn command_for_update() -> Command {
-        return Self::command();
-    }
-}
-
-impl FromArgMatches for Matches {
-    fn from_arg_matches(_matches: &ArgMatches) -> Result<Self, clap::Error> {
-        return Ok(Self);
-    }
-
-    fn update_from_arg_matches(&mut self, _matches: &ArgMatches) -> Result<(), clap::Error> {
-        return Ok(());
-    }
-}
-
-impl Parser for Matches {}
 
 enum Probe {
     Parsed,
@@ -668,10 +640,6 @@ impl<'cmd> Node<'cmd> {
             return Some((arg.get_long()?, arg));
         });
     }
-
-    fn is_in_logs(&self) -> bool {
-        return self.label.split(' ').any(|name| return name == "logs");
-    }
 }
 
 fn collect_nodes<'cmd>(node: Node<'cmd>, nodes: &mut Vec<Node<'cmd>>) {
@@ -706,45 +674,8 @@ fn collect_nodes<'cmd>(node: Node<'cmd>, nodes: &mut Vec<Node<'cmd>>) {
     }
 }
 
-// The `logs` namespace keeps the letters of `tail` and `grep`.
-fn is_logs_flag(long: &str, short: char) -> bool {
-    return matches!(
-        (long, short),
-        ("lines", 'n')
-            | ("level", 'l')
-            | ("since", 's')
-            | ("grep", 'g')
-            | ("ignore-case", 'i')
-            | ("component", 'c')
-            | ("watch", 'w')
-    );
-}
-
-// Removes the short flags that the drift rule does not count.
-fn without_exempt_shorts(cmd: Command, in_logs: bool, hidden: bool) -> Command {
-    let in_logs = in_logs || cmd.get_name() == "logs";
-    let hidden = hidden || cmd.is_hide_set();
-    return cmd
-        .mut_subcommands(|sub| return without_exempt_shorts(sub, in_logs, hidden))
-        .mut_args(|arg| {
-            let Some(short) = arg.get_short() else {
-                return arg;
-            };
-            let is_logs = in_logs
-                && arg
-                    .get_long()
-                    .is_some_and(|long| return is_logs_flag(long, short));
-            let is_hidden = (hidden || arg.is_hide_set()) && short != 'h';
-            if is_logs || is_hidden {
-                return arg.short(None);
-            }
-            return arg;
-        });
-}
-
 fn check_command_tree(prepared: &Command, report: &mut Report) {
-    let counted = without_exempt_shorts(prepared.clone(), false, false);
-    let Err(errors) = validate_command_tree(&counted) else {
+    let Err(errors) = validate_command_tree(prepared) else {
         return;
     };
 
@@ -761,45 +692,13 @@ fn check_command_tree(prepared: &Command, report: &mut Report) {
                 Rule::ShortFlagDrift,
                 format!("{message}; give one of the two another letter or no short flag"),
             ),
-        }
-    }
-}
-
-fn check_short_flag_consistency(nodes: &[Node<'_>], report: &mut Report) {
-    let mut uses: BTreeMap<&str, Vec<(Option<char>, &str)>> = BTreeMap::new();
-    for node in nodes {
-        for (long, arg) in node.visible_options() {
-            let short = arg.get_short();
-            let is_logs =
-                node.is_in_logs() && short.is_some_and(|short| return is_logs_flag(long, short));
-            if is_logs || matches!(arg.get_action(), ArgAction::Version) {
-                continue;
-            }
-            uses.entry(long).or_default().push((short, &node.label));
-        }
-    }
-
-    for (long, seen) in uses {
-        let Some((short, owner)) = seen.iter().find_map(|(short, label)| {
-            return short.map(|short| return (short, *label));
-        }) else {
-            continue;
-        };
-        for (other, label) in &seen {
-            if *other == Some(short) {
-                continue;
-            }
-            let found = other.map_or_else(
-                || return "no short flag".to_owned(),
-                |other| return format!("'-{other}'"),
-            );
-            report.add(
-                label,
+            CommandTreeError::ShortFlagInconsistency {
+                command, expected, ..
+            } => report.add(
+                &command,
                 Rule::ShortFlagConsistency,
-                format!(
-                    "'--{long}' has {found} here but '-{short}' on '{owner}'; add short('{short}') here or drop it there"
-                ),
-            );
+                format!("{message}; add short('{expected}') here or drop it there"),
+            ),
         }
     }
 }
@@ -985,41 +884,13 @@ fn check_values(node: &Node<'_>, host: &HostPaths, report: &mut Report) {
         let shows_default = takes_values
             && !arg.is_hide_default_value_set()
             && !arg.get_default_values().is_empty();
-        let default = arg
-            .get_default_values()
-            .iter()
-            .map(|value| return value.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
         let help = help_text(arg);
 
-        if shows_default && matches!(default.as_str(), "" | "false" | "0s") {
-            report.add(
-                label,
-                Rule::RedundantDefault,
-                format!("'{name}' shows the default {default:?}; set hide_default_value(true)"),
-            );
-        }
         if shows_default && (help.contains("(default ") || help.contains("[default:")) {
             report.add(
                 label,
                 Rule::DuplicateDefault,
                 format!("'{name}' states its default twice; remove it from the help text"),
-            );
-        }
-
-        let possible: Vec<String> = arg
-            .get_possible_values()
-            .iter()
-            .map(|value| return value.get_name().to_owned())
-            .collect();
-        if takes_values && !arg.is_hide_possible_values_set() && possible == ["true", "false"] {
-            report.add(
-                label,
-                Rule::BooleanValues,
-                format!(
-                    "'{name}' lists true and false; make it a switch with ArgAction::SetTrue, or set hide_possible_values(true)"
-                ),
             );
         }
 
@@ -1043,7 +914,7 @@ fn check_values(node: &Node<'_>, host: &HostPaths, report: &mut Report) {
                 label,
                 Rule::HostPath,
                 format!(
-                    "'{name}' shows the local path '{}'; resolve it at run time and describe it in the help text",
+                    "'{name}' holds the local path '{}'; resolve it at run time and describe it in the help text",
                     path.display()
                 ),
             );
@@ -1109,6 +980,166 @@ impl HostPaths {
                     .map(PathBuf::as_path)
                     .find(|path| return Path::new(word).starts_with(path));
             });
+    }
+}
+
+fn plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(ch) = rest.chars().next() {
+        let len = if ch == '\x1b' {
+            escape_sequence_len(rest)
+        } else {
+            plain.push(ch);
+            ch.len_utf8()
+        };
+        rest = rest.get(len..).unwrap_or_default();
+    }
+
+    return plain;
+}
+
+// The titles of the help sections with their indented lines.
+fn help_sections(help: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut sections: Vec<(&str, Vec<&str>)> = Vec::new();
+
+    for line in help.lines() {
+        if line.starts_with(' ') {
+            if let Some((_, lines)) = sections.last_mut() {
+                lines.push(line);
+            }
+        } else if let Some(title) = line.strip_suffix(':') {
+            sections.push((title, Vec::new()));
+        }
+    }
+
+    return sections;
+}
+
+// The long name of each flag row in a section.
+fn listed_flags<'help>(lines: &[&'help str]) -> Vec<&'help str> {
+    return lines
+        .iter()
+        .filter_map(|line| {
+            let row = line.trim_start();
+            // Flag rows start at column 2, or 6 to align past the short flags.
+            if line.len() - row.len() > 6 || !row.starts_with('-') {
+                return None;
+            }
+            let (_, long) = row.split_once("--")?;
+            return long
+                .split(|c: char| return c != '-' && !c.is_alphanumeric())
+                .next();
+        })
+        .collect();
+}
+
+fn check_rendered(node: &Node<'_>, help: &str, host: &HostPaths, report: &mut Report) {
+    let label = &node.label;
+
+    for noise in [
+        "[default: false]",
+        "[default: 0]",
+        "[default: 0s]",
+        "[default: ]",
+        "[default: []]",
+    ] {
+        if help.contains(noise) {
+            report.add(
+                label,
+                Rule::RedundantDefault,
+                format!("help shows '{noise}'; set hide_default_value(true) on that argument"),
+            );
+        }
+    }
+    for listing in [
+        "[possible values: true, false]",
+        "[choices: true, false]",
+        "<true|false>",
+    ] {
+        if help.contains(listing) {
+            report.add(
+                label,
+                Rule::BooleanValues,
+                format!(
+                    "help shows '{listing}'; make that argument a switch with ArgAction::SetTrue, or set hide_possible_values(true)"
+                ),
+            );
+        }
+    }
+
+    let has_version = node.built.get_arguments().any(|arg| {
+        return arg.get_long() == Some("version") && matches!(arg.get_action(), ArgAction::Version);
+    });
+    let sections = help_sections(help);
+    for (title, lines) in &sections {
+        if *title == "Global Flags" {
+            continue;
+        }
+        let flags = listed_flags(lines);
+        let Some(position) = flags.iter().position(|long| return *long == "help") else {
+            continue;
+        };
+        let version = flags.iter().position(|long| return *long == "version");
+        let misplaced_version =
+            has_version && version.is_some_and(|index| return index + 1 != position);
+        if position + 1 != flags.len() || misplaced_version {
+            report.add(
+                label,
+                Rule::HelpLayout,
+                format!(
+                    "'{title}:' lists [{}]; put '--help' last and '--version' right before it",
+                    flags.join(", ")
+                ),
+            );
+        }
+    }
+
+    let heading = node
+        .built
+        .get_subcommand_help_heading()
+        .unwrap_or("Commands");
+    let listing = sections.iter().find(|(title, _)| return *title == heading);
+    if let Some((_, lines)) = listing {
+        let expected: Vec<&str> = listed_subcommands(node.built)
+            .iter()
+            .map(|sub| return sub.get_name())
+            .collect();
+        let shown: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| {
+                let row = line.strip_prefix("  ")?;
+                return row.split([' ', ',']).next();
+            })
+            .filter(|name| return expected.contains(name))
+            .collect();
+        if !shown.is_empty() && shown != expected {
+            report.add(
+                label,
+                Rule::CommandOrder,
+                format!(
+                    "help lists the commands as [{}], not as [{}]; fix override_help or help_template",
+                    shown.join(", "),
+                    expected.join(", ")
+                ),
+            );
+        }
+    }
+
+    let already_reported = report
+        .violations
+        .iter()
+        .any(|violation| return violation.rule == Rule::HostPath);
+    if let Some(path) = host.mentioned(help).filter(|_| return !already_reported) {
+        report.add(
+            label,
+            Rule::HostPath,
+            format!(
+                "help shows the local path '{}'; describe it without the path",
+                path.display()
+            ),
+        );
     }
 }
 

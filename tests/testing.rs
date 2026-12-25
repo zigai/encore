@@ -353,16 +353,24 @@ fn reports_each_broken_rule_on_its_command() {
             "app run",
         ),
         (
-            "false default",
-            || return app().subcommand(command("run").arg(value("color").default_value("false"))),
+            "false default in a custom template",
+            || {
+                return app().subcommand(
+                    command("run")
+                        .help_template("{all-args}")
+                        .arg(value("color").default_value("false")),
+                );
+            },
             Rule::RedundantDefault,
             "app run",
         ),
         (
-            "true and false values",
+            "true and false values in a custom template",
             || {
                 return app().subcommand(
-                    command("run").arg(value("cache").value_parser(value_parser!(bool))),
+                    command("run")
+                        .help_template("{all-args}")
+                        .arg(value("cache").value_parser(value_parser!(bool))),
                 );
             },
             Rule::BooleanValues,
@@ -420,6 +428,37 @@ fn reports_each_broken_rule_on_its_command() {
             },
             Rule::BareGroup,
             "app jobs",
+        ),
+        (
+            "help not the last flag",
+            || {
+                return app().subcommand(
+                    command("run")
+                        .override_help("Flags:\n      --help  Show help\n      --all   All"),
+                );
+            },
+            Rule::HelpLayout,
+            "app run",
+        ),
+        (
+            "custom help lists commands out of order",
+            || {
+                return app()
+                    .override_help("Commands:\n  stop  Stop\n  start  Start\n  help  Help")
+                    .subcommand(command("start"))
+                    .subcommand(command("stop"));
+            },
+            Rule::CommandOrder,
+            "app",
+        ),
+        (
+            "home directory in custom help",
+            || {
+                let home = env::var("HOME").unwrap();
+                return app().subcommand(command("run").override_help(format!("See {home}/app")));
+            },
+            Rule::HostPath,
+            "app run",
         ),
         (
             "unknown flags ignored",
@@ -553,6 +592,18 @@ fn accepts_conventions_that_look_like_violations() {
             )
             .subcommand(command("sync").arg(switch("since").short('s')))
             .subcommand(Command::new("internal").hide(true));
+    })
+    .assert();
+}
+
+#[test]
+fn accepts_templated_help_and_defaults_that_encore_leaves_out() {
+    Contract::new(|| {
+        return app().help_template("{usage}\n\n{all-args}").subcommand(
+            command("run")
+                .arg(value("color").default_value("false"))
+                .arg(value("cache").value_parser(value_parser!(bool))),
+        );
     })
     .assert();
 }

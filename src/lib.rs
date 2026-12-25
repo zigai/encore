@@ -10,6 +10,7 @@ pub mod completion;
 pub mod doctor;
 pub mod editor;
 pub mod files;
+mod help;
 #[cfg(feature = "log-writer")]
 pub mod log_writer;
 #[cfg(feature = "logs")]

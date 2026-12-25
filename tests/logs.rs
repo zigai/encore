@@ -664,7 +664,6 @@ fn derive_commands_run_bare_with_the_global_flags_of_the_app() {
     };
     let headings = ["\nFlags:", "\nFilter Flags:", "\nOutput Flags:"];
     assert!(headings.map(position).is_sorted(), "{help}");
-    assert!(position("--help") < position("\nFilter Flags:"), "{help}");
     assert!(!help.contains("-h,"), "{help}");
 }
 
