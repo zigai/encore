@@ -1,20 +1,27 @@
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
+use std::mem;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::report::{
-    BuildInfo, Check, CheckStatus, ConfigPath, ConfigStatus, Env, EnvSecrets, FixResult,
-    InstallInfo, Paths, Report, Summary,
+    BuildInfo, Check, CheckStatus, ConfigPath, ConfigStatus, DirPath, Env, EnvSecrets, Fix,
+    FixResult, InstallInfo, Paths, Report, Summary,
 };
 use crate::cli::JsonEncodeError;
+use crate::table::clean_cell;
 use crate::term;
 use crate::width::visible_width;
 
-/// Options controlling [`render_text`].
+/// Options controlling [`render_text`] and [`render_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOptions {
     /// Emit 16-color ANSI escapes on status words only.
@@ -24,7 +31,7 @@ pub struct RenderOptions {
     pub tty_width: Option<usize>,
     /// Home directory prefix abbreviated to `~`.
     pub home_dir: Option<PathBuf>,
-    /// When `true`, displays only `warn` and `fail` check rows.
+    /// When `true`, text output leaves out `ok` and `info` rows.
     pub quiet: bool,
 }
 
@@ -86,7 +93,7 @@ impl RenderOptions {
         return self;
     }
 
-    /// Enables or disables quiet mode (showing only `warn` and `fail` rows).
+    /// Enables or disables quiet mode (leaving out `ok` and `info` rows).
     #[must_use]
     pub const fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
@@ -95,13 +102,15 @@ impl RenderOptions {
 }
 
 /// Renders a [`Report`] in the human-readable `doctor` text layout.
+///
+/// Untrusted text is escaped like table cells.
 #[must_use]
 pub fn render_text(report: &Report, opts: &RenderOptions) -> String {
-    let home = opts.home_dir.as_deref();
+    let report = &abbreviated(report, opts.home_dir.as_deref());
     let mut out = String::new();
 
-    write_header(&mut out, report, home);
-    write_groups(&mut out, report, opts, home);
+    write_header(&mut out, report);
+    write_groups(&mut out, report, opts);
 
     let summary = report.summary();
     let _ = writeln!(out);
@@ -114,98 +123,178 @@ pub fn render_text(report: &Report, opts: &RenderOptions) -> String {
     return out;
 }
 
-fn write_header(out: &mut String, report: &Report, home: Option<&Path>) {
-    let build_meta = match (&report.build.commit, &report.build.date) {
-        (Some(commit), Some(date)) => format!(" ({commit}, {date})"),
-        (Some(commit), None) => format!(" ({commit})"),
-        (None, Some(date)) => format!(" ({date})"),
-        (None, None) => String::new(),
-    };
-    let _ = writeln!(
-        out,
-        "{} {}{} {}",
-        report.name, report.version, build_meta, report.build.target
-    );
+// The single place that shortens home paths, so text and JSON cannot differ.
+fn abbreviated(report: &Report, home: Option<&Path>) -> Report {
+    let mut report = report.clone();
+    let short = |text: &mut String| *text = abbreviate_home(text, home);
 
-    let exec_path = abbreviate_home(&report.install.executable, home);
-    let exec_value = match &report.install.method {
-        Some(method) => format!("{exec_path} ({method})"),
-        None => exec_path,
-    };
-    write_header_field(out, "executable", &[exec_value]);
+    short(&mut report.install.executable);
 
-    if !report.paths.config.is_empty() {
-        let values: Vec<String> = report
-            .paths
-            .config
-            .iter()
-            .map(|entry| {
-                return format_config_entry(entry, home);
-            })
-            .collect();
-        write_header_field(out, "config", &values);
+    for entry in &mut report.paths.config {
+        short(&mut entry.path);
     }
 
-    if let Some(data) = &report.paths.data {
-        write_header_field(out, "data", &[abbreviate_home(data, home)]);
+    let paths = &mut report.paths;
+    for dir in [
+        &mut paths.data,
+        &mut paths.cache,
+        &mut paths.state,
+        &mut paths.log,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        short(&mut dir.path);
     }
 
-    if let Some(cache) = &report.paths.cache {
-        write_header_field(out, "cache", &[abbreviate_home(cache, home)]);
+    for extra in &mut report.paths.extra {
+        short(&mut extra.path);
     }
 
-    if let Some(state) = &report.paths.state {
-        write_header_field(out, "state", &[abbreviate_home(state, home)]);
-    }
+    report.env.values_mut().for_each(short);
 
-    if let Some(log) = &report.paths.log {
-        write_header_field(out, "log", &[abbreviate_home(log, home)]);
-    }
+    for check in &mut report.checks {
+        short(&mut check.message);
+        check.details.iter_mut().for_each(short);
 
-    if !report.env.is_empty() || !report.env_secrets.is_empty() {
-        let mut env_lines = Vec::new();
-        for (key, value) in &report.env {
-            let value_display = abbreviate_home(value, home);
-            env_lines.push(format!("{key}={value_display}"));
+        if let Some(Fix {
+            manual, command, ..
+        }) = &mut check.fix
+        {
+            if let Some(manual) = manual {
+                short(manual);
+            }
+
+            // A shell does not expand `~` inside quotes.
+            if let Some(command) = command {
+                *command = abbreviate(command, home, false);
+            }
         }
-
-        for secret in &report.env_secrets {
-            env_lines.push(format!("{secret} (set)"));
-        }
-
-        write_header_field(out, "env", &env_lines);
     }
+
+    for fix in &mut report.fixes {
+        short(&mut fix.action);
+        short(&mut fix.result);
+    }
+
+    return report;
 }
 
-fn format_config_entry(entry: &ConfigPath, home: Option<&Path>) -> String {
-    let path = abbreviate_home(&entry.path, home);
+fn write_header(out: &mut String, report: &Report) {
+    let build = &report.build;
+    let details: Vec<&str> = [
+        build.commit.as_deref(),
+        build.dirty.then_some("dirty"),
+        build.date.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let build_meta = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+    let identity = format!(
+        "{} {}{} {}",
+        report.name, report.version, build_meta, build.target
+    );
+    let _ = writeln!(out, "{}", clean_cell(&identity));
+
+    let paths = &report.paths;
+    let label_width = paths
+        .extra
+        .iter()
+        .map(|extra| return visible_width(&clean_cell(&extra.name)))
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let mut field = |label: &str, values: &[String]| {
+        write_header_field(out, label_width, label, values);
+    };
+
+    let executable = &report.install.executable;
+    let executable = report.install.method.as_ref().map_or_else(
+        || return executable.clone(),
+        |method| return format!("{executable} ({method})"),
+    );
+    field("executable", &[executable]);
+
+    let config: Vec<String> = paths.config.iter().map(format_config_entry).collect();
+    field("config", &config);
+
+    for (label, dir) in [
+        ("data", &paths.data),
+        ("cache", &paths.cache),
+        ("state", &paths.state),
+        ("log", &paths.log),
+    ] {
+        if let Some(DirPath { path, source }) = dir {
+            field(label, &[with_source(path, source.as_deref())]);
+        }
+    }
+
+    for extra in &paths.extra {
+        field(
+            &extra.name,
+            &[with_source(&extra.path, extra.source.as_deref())],
+        );
+    }
+
+    let mut variables: Vec<(&str, String)> = report
+        .env
+        .iter()
+        .map(|(key, value)| return (key.as_str(), format!("{key}={value}")))
+        .chain(
+            report
+                .env_secrets
+                .iter()
+                .map(|key| return (key.as_str(), format!("{key} (set)"))),
+        )
+        .collect();
+    variables.sort();
+    let variables: Vec<String> = variables.into_iter().map(|(_, line)| return line).collect();
+    field("env", &variables);
+}
+
+fn with_source(path: &str, source: Option<&str>) -> String {
+    return source.map_or_else(
+        || return path.to_owned(),
+        |source| return format!("{path} (via {source})"),
+    );
+}
+
+fn format_config_entry(entry: &ConfigPath) -> String {
     let note = match (entry.status, &entry.source) {
         (ConfigStatus::Skipped, Some(source)) => format!("skipped ({source})"),
         (status, Some(source)) => format!("{}, via {source}", status.as_label()),
         (status, None) => status.as_label().to_owned(),
     };
-    return format!("{path} ({note})");
+    return format!("{} ({note})", entry.path);
 }
 
-fn write_header_field(out: &mut String, label: &str, values: &[String]) {
-    let label_width = 10;
+fn write_header_field(out: &mut String, label_width: usize, label: &str, values: &[String]) {
+    let label = clean_cell(label);
+    let pad = " ".repeat(label_width.saturating_sub(visible_width(&label)));
     let indent = " ".repeat(2 + label_width + 2);
 
     for (idx, value) in values.iter().enumerate() {
+        let value = clean_cell(value);
+
         if idx == 0 {
-            let _ = writeln!(out, "  {label:<label_width$}  {value}");
+            let _ = writeln!(out, "  {label}{pad}  {value}");
         } else {
             let _ = writeln!(out, "{indent}{value}");
         }
     }
 }
 
-fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions, home: Option<&Path>) {
+fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions) {
     let visible_checks: Vec<&Check> = report
         .checks
         .iter()
         .filter(|check| {
-            return !opts.quiet || matches!(check.status, CheckStatus::Warn | CheckStatus::Fail);
+            return !opts.quiet || !matches!(check.status, CheckStatus::Ok | CheckStatus::Info);
         })
         .collect();
 
@@ -216,7 +305,7 @@ fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions, home: O
     let name_width = visible_checks
         .iter()
         .map(|check| {
-            return visible_width(short_check_name(check));
+            return visible_width(&clean_cell(short_check_name(check)));
         })
         .max()
         .unwrap_or(0)
@@ -229,29 +318,25 @@ fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions, home: O
         }
     }
 
-    let msg_col = 2 + 4 + 2 + name_width + 2;
-
     for group in group_order {
         let _ = writeln!(out);
-        let _ = writeln!(out, "{group}");
+        let _ = writeln!(out, "{}", clean_cell(group));
 
         for check in &visible_checks {
             if check.group != group {
                 continue;
             }
-            write_check_row(out, report, check, name_width, msg_col, opts, home);
+            write_check_row(out, &report.name, check, name_width, opts);
         }
     }
 }
 
 fn write_check_row(
     out: &mut String,
-    report: &Report,
+    app: &str,
     check: &Check,
     name_width: usize,
-    msg_col: usize,
     opts: &RenderOptions,
-    home: Option<&Path>,
 ) {
     let word = check.status.as_word();
     let pad = " ".repeat(4usize.saturating_sub(word.len()));
@@ -261,53 +346,41 @@ fn write_check_row(
         format!("{word}{pad}")
     };
 
-    let name = short_check_name(check);
-    let name_pad = " ".repeat(name_width.saturating_sub(visible_width(name)));
+    let name = clean_cell(short_check_name(check));
+    let name_pad = " ".repeat(name_width.saturating_sub(visible_width(&name)));
     let prefix = format!("  {styled_status}  {name}{name_pad}  ");
-    let message = abbreviate_home(&check.message, home);
+    let msg_col = 2 + 4 + 2 + name_width + 2;
 
-    match opts.tty_width {
-        Some(width) => {
-            let wrapped = wrap_with_indent(&message, msg_col, width);
-            let _ = writeln!(out, "{prefix}{wrapped}");
-        }
-        None => {
-            let _ = writeln!(out, "{prefix}{message}");
-        }
-    }
+    write_wrapped(out, &prefix, msg_col, &check.message, opts.tty_width);
 
     let detail_indent = " ".repeat(msg_col);
     for detail in &check.details {
-        let detail_text = abbreviate_home(detail, home);
-        match opts.tty_width {
-            Some(width) => {
-                let wrapped = wrap_with_indent(&detail_text, msg_col, width);
-                let _ = writeln!(out, "{detail_indent}{wrapped}");
-            }
-            None => {
-                let _ = writeln!(out, "{detail_indent}{detail_text}");
-            }
-        }
+        write_wrapped(out, &detail_indent, msg_col, detail, opts.tty_width);
     }
 
     if let Some(fix) = &check.fix {
-        let manual = abbreviate_home(&fix.manual, home);
-        let fix_text = if fix.automatic && !manual.contains("--fix") {
-            format!("{manual} (or: {} doctor --fix)", report.name)
-        } else {
-            manual
+        let step = fix.command.as_deref().or(fix.manual.as_deref());
+        let automatic = format!("{app} doctor --fix");
+        let fix_text = match step {
+            Some(step) if fix.automatic && !step.contains(&automatic) => {
+                format!("{step} (or: {automatic})")
+            }
+            Some(step) => step.to_owned(),
+            None if fix.automatic => automatic,
+            None => return,
         };
         let fix_prefix = "        fix: ";
-        match opts.tty_width {
-            Some(width) => {
-                let wrapped = wrap_with_indent(&fix_text, fix_prefix.len(), width);
-                let _ = writeln!(out, "{fix_prefix}{wrapped}");
-            }
-            None => {
-                let _ = writeln!(out, "{fix_prefix}{fix_text}");
-            }
-        }
+        write_wrapped(out, fix_prefix, fix_prefix.len(), &fix_text, opts.tty_width);
     }
+}
+
+fn write_wrapped(out: &mut String, prefix: &str, column: usize, text: &str, width: Option<usize>) {
+    let text = clean_cell(text);
+    let text = match width {
+        Some(width) => wrap_with_indent(&text, column, width),
+        None => text,
+    };
+    let _ = writeln!(out, "{prefix}{text}");
 }
 
 fn short_check_name(check: &Check) -> &str {
@@ -340,7 +413,7 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
                 current.push_str(word);
                 current_len += 1 + word_len;
             } else {
-                lines.push(std::mem::take(&mut current));
+                lines.push(mem::take(&mut current));
                 current.push_str(word);
                 current_len = word_len;
             }
@@ -364,6 +437,10 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
 /// Abbreviates occurrences of `home` directory prefixes inside `text` to `~`.
 #[must_use]
 pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
+    return abbreviate(text, home, true);
+}
+
+fn abbreviate(text: &str, home: Option<&Path>, inside_quotes: bool) -> String {
     let Some(home_path) = home else {
         return text.to_owned();
     };
@@ -392,9 +469,8 @@ pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
         let prev_char = before.chars().next_back().or_else(|| {
             return result.chars().next_back();
         });
-        let leading_ok = match prev_char {
-            None => true,
-            Some(ch) => matches!(
+        let leading_ok = prev_char.is_none_or(|ch| {
+            return matches!(
                 ch,
                 ' ' | '\t'
                     | '\n'
@@ -409,11 +485,10 @@ pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
                     | '<'
                     | '"'
                     | '\''
-            ),
-        };
-        let trailing_ok = match after.chars().next() {
-            None => true,
-            Some(ch) => matches!(
+            );
+        });
+        let trailing_ok = after.chars().next().is_none_or(|ch| {
+            return matches!(
                 ch,
                 '/' | '\\'
                     | ' '
@@ -429,10 +504,12 @@ pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
                     | '>'
                     | '"'
                     | '\''
-            ),
-        };
+            );
+        });
 
-        if leading_ok && trailing_ok {
+        let quoted = matches!(prev_char, Some('"' | '\''));
+
+        if leading_ok && trailing_ok && (inside_quotes || !quoted) {
             result.push('~');
         } else {
             result.push_str(home_trimmed);
@@ -471,12 +548,14 @@ fn is_empty_slice<T>(slice: &[T]) -> bool {
 ///
 /// Omits absent optional fields (`paths` when empty, `env` when empty, `env_secrets`
 /// when empty, `fixes` when empty, and optional check fields) while keeping zero counts
-/// in `summary`.
+/// in `summary`. Home paths are abbreviated as in text, and no control character is
+/// left unescaped.
 ///
 /// # Errors
 ///
 /// Returns [`JsonEncodeError`] if JSON serialization fails.
-pub fn render_json(report: &Report) -> Result<String, JsonEncodeError> {
+pub fn render_json(report: &Report, opts: &RenderOptions) -> Result<String, JsonEncodeError> {
+    let report = &abbreviated(report, opts.home_dir.as_deref());
     let dto = ReportJson {
         version: &report.version,
         build: &report.build,
@@ -489,7 +568,18 @@ pub fn render_json(report: &Report) -> Result<String, JsonEncodeError> {
         verdict: report.verdict(),
         summary: report.summary(),
     };
-    let mut rendered = serde_json::to_string_pretty(&dto).map_err(JsonEncodeError::new)?;
+
+    let json = serde_json::to_string_pretty(&dto).map_err(JsonEncodeError::new)?;
+    let mut rendered = String::with_capacity(json.len() + 1);
+    // Serde leaves DEL, C1 and bidirectional controls raw, and only inside strings.
+    for ch in json.chars() {
+        if ch != '\n' && term::needs_escape(ch) {
+            let _ = write!(rendered, "\\u{:04x}", u32::from(ch));
+        } else {
+            rendered.push(ch);
+        }
+    }
+
     rendered.push('\n');
     return Ok(rendered);
 }

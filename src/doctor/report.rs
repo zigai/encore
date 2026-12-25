@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
+use std::env::consts;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{EXIT_ERROR, EXIT_OK};
+use crate::version::VersionInfo;
+use crate::xdg::{AppDir, DirSource};
 
 /// Map of non-secret environment variables displayed in a [`Report`].
 pub type Env = BTreeMap<String, String>;
@@ -19,8 +23,41 @@ pub struct BuildInfo {
     /// Build date (`YYYY-MM-DD`), when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    /// Whether the source tree had uncommitted changes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dirty: bool,
     /// Target OS and architecture (for example `linux/amd64`).
     pub target: String,
+}
+
+impl From<&VersionInfo> for BuildInfo {
+    fn from(info: &VersionInfo) -> Self {
+        let os = match consts::OS {
+            "macos" => "darwin",
+            os => os,
+        };
+        let arch = match consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "x86" => "386",
+            arch => arch,
+        };
+
+        return Self {
+            commit: info.commit.clone(),
+            date: info.date.clone(),
+            dirty: info.dirty,
+            target: format!("{os}/{arch}"),
+        };
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    return !*value;
 }
 
 /// Running executable metadata shown in the `doctor` header.
@@ -73,6 +110,89 @@ pub struct ConfigPath {
     pub source: Option<String>,
 }
 
+/// A directory the tool uses, and what selected it.
+///
+/// JSON output holds only the path; the source appears in text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct DirPath {
+    /// Display path of the directory.
+    pub path: String,
+    /// Selecting flag or environment variable, or `None` for the default.
+    pub source: Option<String>,
+}
+
+impl DirPath {
+    /// Sets the selecting flag or environment variable.
+    #[must_use]
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        return self;
+    }
+}
+
+impl From<String> for DirPath {
+    fn from(path: String) -> Self {
+        return Self { path, source: None };
+    }
+}
+
+impl From<&str> for DirPath {
+    fn from(path: &str) -> Self {
+        return Self::from(path.to_owned());
+    }
+}
+
+impl From<&Path> for DirPath {
+    fn from(path: &Path) -> Self {
+        return Self::from(path.display().to_string());
+    }
+}
+
+impl From<AppDir> for DirPath {
+    fn from(dir: AppDir) -> Self {
+        let source = match dir.source {
+            DirSource::Env(variable) => Some(variable.to_owned()),
+            DirSource::Default => None,
+        };
+        return Self {
+            path: dir.path.display().to_string(),
+            source,
+        };
+    }
+}
+
+impl From<DirPath> for String {
+    fn from(dir: DirPath) -> Self {
+        return dir.path;
+    }
+}
+
+/// A further directory or file of the tool, shown under its own name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedPath {
+    /// Header label.
+    pub name: String,
+    /// Display path.
+    pub path: String,
+    /// Selecting flag or environment variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl NamedPath {
+    /// Creates a named path.
+    #[must_use]
+    pub fn new(name: impl Into<String>, path: impl Into<DirPath>) -> Self {
+        let dir = path.into();
+        return Self {
+            name: name.into(),
+            path: dir.path,
+            source: dir.source,
+        };
+    }
+}
+
 /// Applicable tool locations resolved for this run.
 ///
 /// Unused directory fields stay `None` and are omitted from both text and JSON output.
@@ -83,16 +203,19 @@ pub struct Paths {
     pub config: Vec<ConfigPath>,
     /// Applicable XDG data directory.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<String>,
+    pub data: Option<DirPath>,
     /// Applicable XDG cache directory.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache: Option<String>,
+    pub cache: Option<DirPath>,
     /// Applicable XDG state directory.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
+    pub state: Option<DirPath>,
     /// Applicable log directory.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub log: Option<String>,
+    pub log: Option<DirPath>,
+    /// Further named paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<NamedPath>,
 }
 
 impl Paths {
@@ -103,7 +226,8 @@ impl Paths {
             && self.data.is_none()
             && self.cache.is_none()
             && self.state.is_none()
-            && self.log.is_none();
+            && self.log.is_none()
+            && self.extra.is_empty();
     }
 }
 
@@ -150,10 +274,36 @@ impl CheckStatus {
 /// Remediation instructions for a `warn` or `fail` check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fix {
-    /// Exact command or manual step to fix the problem.
-    pub manual: String,
+    /// Manual step, for when no command fixes the problem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual: Option<String>,
+    /// Exact command that fixes the problem. Text output prefers it to `manual`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Whether `<app> doctor --fix` can apply this repair automatically.
     pub automatic: bool,
+}
+
+impl Fix {
+    /// Creates a fix the user carries out by hand.
+    #[must_use]
+    pub fn manual(step: impl Into<String>) -> Self {
+        return Self {
+            manual: Some(step.into()),
+            command: None,
+            automatic: false,
+        };
+    }
+
+    /// Creates a fix that is a command to run.
+    #[must_use]
+    pub fn command(command: impl Into<String>) -> Self {
+        return Self {
+            manual: None,
+            command: Some(command.into()),
+            automatic: false,
+        };
+    }
 }
 
 /// Record of an automatic repair executed under `doctor --fix`.
@@ -250,12 +400,14 @@ impl Report {
     }
 
     /// Records a non-secret environment variable value.
+    ///
+    /// The value of a name already recorded as secret is dropped.
     pub fn set_env(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
-        self.env_secrets.retain(|existing| {
-            return existing != &key;
-        });
-        self.env.insert(key, value.into());
+
+        if !self.env_secrets.contains(&key) {
+            self.env.insert(key, value.into());
+        }
     }
 
     /// Records a set secret environment variable name without storing its value.
@@ -265,6 +417,7 @@ impl Report {
 
         if !self.env_secrets.contains(&key) {
             self.env_secrets.push(key);
+            self.env_secrets.sort();
         }
     }
 

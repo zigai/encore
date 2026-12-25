@@ -629,7 +629,7 @@ fn clean_row(cells: &[String]) -> Vec<String> {
     return cells.iter().map(|cell| return clean_cell(cell)).collect();
 }
 
-fn clean_cell(text: &str) -> String {
+pub(crate) fn clean_cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut open = OpenState::default();
     let mut rest = text;
