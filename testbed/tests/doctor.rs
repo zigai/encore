@@ -45,6 +45,20 @@ impl Home {
         return home;
     }
 
+    // Nothing fails, and only the stale lock is left to warn about.
+    fn healthy() -> Self {
+        let home = Self::broken();
+        home.write("config/testbed/config.toml", "colour = blue\n");
+        home.tool("echo 'testbed-tool 2.4.1'");
+        fs::set_permissions(
+            home.path("cache/testbed"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod");
+
+        return home;
+    }
+
     fn path(&self, relative: &str) -> PathBuf {
         return self.0.path().join(relative);
     }
@@ -71,6 +85,9 @@ impl Home {
         let mut command = testbed(args);
         for name in [
             "TESTBED_CONFIG",
+            "TESTBED_DRY_RUN",
+            "TESTBED_FIX_COMMAND",
+            "TESTBED_REPAIR",
             "TESTBED_NO_CONFIG",
             "TESTBED_REGISTRY",
             "TESTBED_SOCKET",
@@ -334,7 +351,8 @@ fn without_a_terminal_fix_refuses_destructive_repairs_only() {
     );
     assert!(output.stdout.contains("ok    dir"), "{}", output.stdout);
     assert!(output.stdout.contains("info  index"), "{}", output.stdout);
-    assert_eq!(output.code(), 0, "{}", output.stdout);
+    // The refused repair failed, although no check does.
+    assert_eq!(output.code(), 1, "{}", output.stdout);
 
     let output = home.run(&["doctor", "--fix", "--json"]);
     let report: Value = serde_json::from_str(&output.stdout).expect("json");
@@ -426,4 +444,167 @@ fn a_signal_during_a_probe_leaves_no_process() {
         assert!(!is_running(&child), "{child} still runs");
         fs::remove_file(&pid).expect("remove");
     }
+}
+
+fn repair_lines(stderr: &str) -> Vec<&str> {
+    return stderr
+        .lines()
+        .filter(|line| return !line.starts_with("Fixing "))
+        .collect();
+}
+
+fn results(output: &Output) -> Vec<String> {
+    let report: Value = serde_json::from_str(&output.stdout).expect("json");
+    return report
+        .get("fixes")
+        .and_then(Value::as_array)
+        .expect("fixes")
+        .iter()
+        .map(|fix| return fix["result"].as_str().expect("result").to_owned())
+        .collect();
+}
+
+#[test]
+fn text_mode_says_what_became_of_each_repair_and_quiet_only_what_failed() {
+    if is_root() {
+        return;
+    }
+    let refused = "Failed: delete the stale lock: ";
+
+    for (args, applied) in [
+        (&["doctor", "--fix"][..], true),
+        (&["doctor", "--fix", "--quiet"], false),
+    ] {
+        let output = Home::broken().run(args);
+        let lines = repair_lines(&output.stderr);
+
+        assert_eq!(
+            lines.contains(&"Applied: make the cache directory writable"),
+            applied,
+            "{lines:?}"
+        );
+        assert!(
+            lines.last().is_some_and(|line| {
+                return line.starts_with(refused) && line.contains("--yes");
+            }),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 1 + usize::from(applied), "{lines:?}");
+    }
+
+    let json = Home::broken().run(&["doctor", "--fix", "--json"]);
+    assert_eq!(json.stderr, "");
+}
+
+#[test]
+fn a_failed_repair_exits_one_although_no_check_fails() {
+    let home = Home::healthy();
+    let doctor = |args: &[&str]| {
+        return run(home.command(args).env("TESTBED_REPAIR", "error"));
+    };
+
+    let text = doctor(&["doctor", "--fix", "--yes"]);
+    assert_eq!(text.code(), 1, "{}", text.stdout);
+    assert!(text.stdout.contains("No failures"), "{}", text.stdout);
+    // One line, with the home folder shortened and nothing raw.
+    assert!(
+        repair_lines(&text.stderr).contains(&"Failed: rebuild ~/index: disk\\nfull\\x1b[2J"),
+        "{:?}",
+        text.stderr
+    );
+
+    let json = doctor(&["doctor", "--fix", "--yes", "--json"]);
+    assert_eq!(json.code(), 1, "{}", json.stdout);
+}
+
+#[test]
+fn a_repair_that_leaves_its_check_failing_exits_one() {
+    let home = Home::healthy();
+    let doctor = |args: &[&str]| {
+        return run(home.command(args).env("TESTBED_REPAIR", "useless"));
+    };
+
+    let text = doctor(&["doctor", "--fix", "--yes"]);
+    assert_eq!(text.code(), 1, "{}", text.stdout);
+    assert!(
+        text.stderr.contains("Applied: rebuild ~/index"),
+        "{}",
+        text.stderr
+    );
+    assert!(text.stdout.contains("fail  index"), "{}", text.stdout);
+
+    let json = doctor(&["doctor", "--fix", "--yes", "--json"]);
+    assert_eq!(json.code(), 1, "{}", json.stdout);
+    assert!(
+        results(&json)
+            .iter()
+            .all(|result| return result == "applied")
+    );
+}
+
+#[test]
+fn a_declined_repair_is_skipped_and_does_not_fail_the_run() {
+    let home = Home::healthy();
+
+    let mut terminal = Terminal::spawn(&mut home.command(&["doctor", "--fix"]));
+    terminal.wait_for("[y/N]");
+    terminal.type_bytes(b"n\n");
+    terminal.wait_for("Skipped: delete the stale lock");
+    let (status, _) = terminal.finish();
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(home.path("data/testbed/stale.lock").exists());
+
+    // Nobody can be asked in JSON mode, so the repair fails there.
+    let json = home.run(&["doctor", "--fix", "--json"]);
+    assert_eq!(json.code(), 1, "{}", json.stdout);
+}
+
+#[test]
+fn a_dry_run_changes_and_asks_nothing() {
+    if is_root() {
+        return;
+    }
+    let planned = [
+        "Would apply: make the cache directory writable",
+        "Would apply: delete the stale lock",
+    ];
+
+    for (home, code) in [(Home::broken(), 1), (Home::healthy(), 0)] {
+        let dry = |args: &[&str]| {
+            return run(home.command(args).env("TESTBED_DRY_RUN", "1"));
+        };
+        let before = home.snapshot();
+
+        let text = dry(&["doctor", "--fix"]);
+        let json = dry(&["doctor", "--fix", "--json"]);
+
+        assert_eq!(home.snapshot(), before);
+        assert_eq!(text.code(), code, "{}", text.stdout);
+        assert_eq!(json.code(), code, "{}", json.stdout);
+        let lines: Vec<&str> = text.stderr.lines().collect();
+        assert_eq!(lines, planned[planned.len() - lines.len()..], "{lines:?}");
+        assert!(
+            results(&json)
+                .iter()
+                .all(|result| return result == "planned")
+        );
+        assert_eq!(results(&json).len(), lines.len());
+        assert_eq!(json.stderr, "");
+    }
+}
+
+#[test]
+fn the_fix_hint_names_the_command_of_the_application() {
+    let home = Home::healthy();
+
+    let output = run(home
+        .command(&["doctor"])
+        .env("TESTBED_FIX_COMMAND", "testbed host repair"));
+
+    assert_eq!(output.stderr, "Run 'testbed host repair' to apply 1 fix.\n");
+    assert!(
+        output.stdout.contains("(or: testbed host repair)"),
+        "{}",
+        output.stdout
+    );
 }

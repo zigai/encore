@@ -40,14 +40,15 @@ impl Default for RenderOptions {
         return Self {
             color: false,
             tty_width: None,
-            home_dir: env::var_os("HOME").map(PathBuf::from),
+            home_dir: home_from_env(),
             quiet: false,
         };
     }
 }
 
 impl RenderOptions {
-    /// Detects terminal capability, color policy, width, and `$HOME` from the environment.
+    /// Detects terminal capability, color policy, width, and the home directory from the
+    /// environment.
     #[must_use]
     pub fn detect() -> Self {
         let is_tty = io::stdout().is_terminal();
@@ -61,7 +62,7 @@ impl RenderOptions {
         return Self {
             color: term::color_enabled(is_tty),
             tty_width,
-            home_dir: env::var_os("HOME").map(PathBuf::from),
+            home_dir: home_from_env(),
             quiet: false,
         };
     }
@@ -99,6 +100,12 @@ impl RenderOptions {
         self.quiet = quiet;
         return self;
     }
+}
+
+// `HOME`, or `USERPROFILE` on Windows.
+fn home_from_env() -> Option<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    return env::var_os(variable).map(PathBuf::from);
 }
 
 /// Renders a [`Report`] in the human-readable `doctor` text layout.
@@ -177,6 +184,7 @@ fn abbreviated(report: &Report, home: Option<&Path>) -> Report {
         short(&mut fix.result);
     }
 
+    report.fix_command = abbreviate(&report.fix_command, home, false);
     return report;
 }
 
@@ -326,14 +334,14 @@ fn write_groups(out: &mut String, report: &Report, opts: &RenderOptions) {
             if check.group != group {
                 continue;
             }
-            write_check_row(out, &report.name, check, name_width, opts);
+            write_check_row(out, &report.fix_command, check, name_width, opts);
         }
     }
 }
 
 fn write_check_row(
     out: &mut String,
-    app: &str,
+    automatic: &str,
     check: &Check,
     name_width: usize,
     opts: &RenderOptions,
@@ -360,13 +368,12 @@ fn write_check_row(
 
     if let Some(fix) = &check.fix {
         let step = fix.command.as_deref().or(fix.manual.as_deref());
-        let automatic = format!("{app} doctor --fix");
         let fix_text = match step {
-            Some(step) if fix.automatic && !step.contains(&automatic) => {
+            Some(step) if fix.automatic && !step.contains(automatic) => {
                 format!("{step} (or: {automatic})")
             }
             Some(step) => step.to_owned(),
-            None if fix.automatic => automatic,
+            None if fix.automatic => automatic.to_owned(),
             None => return,
         };
         let fix_prefix = "        fix: ";
@@ -437,6 +444,20 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
     return result;
 }
 
+// Serde leaves DEL, C1 and bidirectional controls raw, and only inside strings.
+pub(crate) fn escape_json(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len() + 1);
+    for ch in json.chars() {
+        if ch != '\n' && term::needs_escape(ch) {
+            let _ = write!(escaped, "\\u{:04x}", u32::from(ch));
+        } else {
+            escaped.push(ch);
+        }
+    }
+
+    return escaped;
+}
+
 /// Abbreviates occurrences of `home` directory prefixes inside `text` to `~`.
 #[must_use]
 pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
@@ -450,7 +471,7 @@ fn abbreviate(text: &str, home: Option<&Path>, inside_quotes: bool) -> String {
     let Some(home_str) = home_path.to_str() else {
         return text.to_owned();
     };
-    let home_trimmed = home_str.trim_end_matches('/');
+    let home_trimmed = home_str.trim_end_matches(|c| return c == '/' || cfg!(windows) && c == '\\');
 
     if home_trimmed.is_empty() || home_trimmed == "/" {
         return text.to_owned();
@@ -573,16 +594,7 @@ pub fn render_json(report: &Report, opts: &RenderOptions) -> Result<String, Json
     };
 
     let json = serde_json::to_string_pretty(&dto).map_err(JsonEncodeError::new)?;
-    let mut rendered = String::with_capacity(json.len() + 1);
-    // Serde leaves DEL, C1 and bidirectional controls raw, and only inside strings.
-    for ch in json.chars() {
-        if ch != '\n' && term::needs_escape(ch) {
-            let _ = write!(rendered, "\\u{:04x}", u32::from(ch));
-        } else {
-            rendered.push(ch);
-        }
-    }
-
+    let mut rendered = escape_json(&json);
     rendered.push('\n');
     return Ok(rendered);
 }

@@ -2,11 +2,18 @@ use std::io::{self, Write};
 
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 
-use super::render::{RenderOptions, render_json, render_text};
+use super::render::{RenderOptions, abbreviate_home, render_json, render_text};
+use super::report::{FAILED, PLANNED, Report, SKIPPED};
 use super::runner::{Doctor, DoctorError};
 use crate::cli::EXIT_OK;
 use crate::run::Failure;
 use crate::term;
+
+const FIX_HELP: &str = "Apply automatic repairs";
+const YES_HELP: &str = "Skip confirmation prompts for destructive repairs";
+const OFFLINE_HELP: &str = "Skip checks that need the network";
+const QUIET_HELP: &str = "Show only problems, skipped checks and the summary";
+const JSON_HELP: &str = "Print the report as JSON";
 
 /// The `doctor` flags of one invocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,6 +32,10 @@ pub struct Options {
     pub quiet: bool,
     /// Print JSON.
     pub json: bool,
+    /// With `fix`, change and ask nothing, and report the repairs as `planned`.
+    ///
+    /// No flag sets this; an application with a global `--dry-run` does.
+    pub dry_run: bool,
 }
 
 /// The `doctor` arguments for a derive CLI, to flatten or to use as a subcommand
@@ -71,25 +82,33 @@ fn augment(command: Command, fix: bool, offline: bool) -> Command {
     let mut command = command.about("Diagnose installation, configuration and environment");
 
     if fix {
-        command = command.arg(flag("fix", "Apply automatic repairs")).arg(
-            flag("yes", "Skip confirmation prompts for destructive repairs")
-                .short('y')
-                .requires("fix"),
-        );
+        command = command
+            .arg(flag("fix", FIX_HELP))
+            .arg(flag("yes", YES_HELP).short('y').requires("fix"));
     }
     if offline {
-        command = command.arg(flag("offline", "Skip checks that need the network"));
+        command = command.arg(flag("offline", OFFLINE_HELP));
     }
 
     return command
-        .arg(
-            flag(
-                "quiet",
-                "Show only problems, skipped checks and the summary",
-            )
-            .short('q'),
-        )
-        .arg(flag("json", "Print the report as JSON"));
+        .arg(flag("quiet", QUIET_HELP).short('q'))
+        .arg(flag("json", JSON_HELP));
+}
+
+// Whether `arg` is one of the flags `augment` adds.
+#[cfg(feature = "testing")]
+pub(crate) fn is_own_arg(arg: &Arg) -> bool {
+    let help = match arg.get_id().as_str() {
+        "fix" => FIX_HELP,
+        "yes" => YES_HELP,
+        "offline" => OFFLINE_HELP,
+        "quiet" => QUIET_HELP,
+        "json" => JSON_HELP,
+        _ => return false,
+    };
+    return arg
+        .get_help()
+        .is_some_and(|own| return own.to_string() == help);
 }
 
 fn read(matches: &ArgMatches) -> Options {
@@ -108,6 +127,7 @@ fn read(matches: &ArgMatches) -> Options {
         offline: flag("offline"),
         quiet: flag("quiet"),
         json: flag("json"),
+        dry_run: false,
     };
 }
 
@@ -123,13 +143,12 @@ impl Doctor {
         );
     }
 
-    /// Runs `doctor` for a derive CLI and prints the report to standard output.
+    /// Runs `doctor` for a derive CLI as [`Doctor::run_with`] does.
     ///
     /// # Errors
     ///
-    /// Returns [`Failure::silent`] with exit code `1` when a check fails, and a
-    /// reported failure when the checks are inconsistent with each other or with
-    /// `FIX` and `OFFLINE`, or standard output cannot be written.
+    /// As [`Doctor::run_with`], and a reported failure when the checks call for a
+    /// flag that `FIX` or `OFFLINE` leaves out.
     pub fn run<const FIX: bool, const OFFLINE: bool>(
         &self,
         args: &DoctorArgs<FIX, OFFLINE>,
@@ -142,7 +161,7 @@ impl Doctor {
             return Err(DoctorError::FlagNotOffered { flag }.into());
         }
 
-        return self.report_to_stdout(&args.options);
+        return self.run_with(&args.options);
     }
 
     /// Runs `doctor` with the matches of [`Doctor::command`].
@@ -151,10 +170,21 @@ impl Doctor {
     ///
     /// As [`Doctor::run`].
     pub fn run_matches(&self, matches: &ArgMatches) -> Result<(), Failure> {
-        return self.report_to_stdout(&read(matches));
+        return self.run_with(&read(matches));
     }
 
-    fn report_to_stdout(&self, options: &Options) -> Result<(), Failure> {
+    /// Runs `doctor` with `options`, such as parsed ones merged with an
+    /// application's global flags, and prints the report to standard output.
+    ///
+    /// In text mode, one line per repair follows on standard error, and with
+    /// [`Options::quiet`] only the failed ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Failure::silent`] with exit code `1` when a check or a repair
+    /// fails, and a reported failure when the checks are inconsistent with each
+    /// other or the output cannot be written.
+    pub fn run_with(&self, options: &Options) -> Result<(), Failure> {
         let report = self.collect(options)?;
         let render = RenderOptions::detect().quiet(options.quiet);
         let output = if options.json {
@@ -167,13 +197,17 @@ impl Doctor {
         stdout.write_all(output.as_bytes())?;
         stdout.flush()?;
 
+        if !options.json {
+            write_repairs(&mut io::stderr(), &report, &render)?;
+        }
+
         let fixes = report.automatic_fix_count();
         if fixes > 0 && !options.fix && !options.quiet && !options.json {
             let noun = if fixes == 1 { "fix" } else { "fixes" };
             writeln!(
                 io::stderr(),
-                "Run '{} doctor --fix' to apply {fixes} {noun}.",
-                term::escape_controls(&report.name)
+                "Run '{}' to apply {fixes} {noun}.",
+                term::escape_controls(&report.fix_command)
             )?;
         }
 
@@ -182,4 +216,32 @@ impl Doctor {
         }
         return Ok(());
     }
+}
+
+fn write_repairs(
+    writer: &mut impl Write,
+    report: &Report,
+    render: &RenderOptions,
+) -> io::Result<()> {
+    let shown = |text: &str| {
+        let text = abbreviate_home(text, render.home_dir.as_deref());
+        return term::escape_controls(&text).into_owned();
+    };
+
+    for fix in &report.fixes {
+        let action = shown(&fix.action);
+        let line = if let Some(reason) = fix.result.strip_prefix(FAILED) {
+            format!("Failed: {action}: {}", shown(reason))
+        } else if render.quiet {
+            continue;
+        } else if fix.result == PLANNED {
+            format!("Would apply: {action}")
+        } else if fix.result == SKIPPED {
+            format!("Skipped: {action}")
+        } else {
+            format!("Applied: {action}")
+        };
+        writeln!(writer, "{line}")?;
+    }
+    return Ok(());
 }

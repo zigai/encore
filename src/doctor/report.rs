@@ -8,6 +8,12 @@ use crate::cli::{EXIT_ERROR, EXIT_OK};
 use crate::version::VersionInfo;
 use crate::xdg::{AppDir, DirSource};
 
+// The values of `FixResult::result`; a failed one has its reason after the prefix.
+pub(super) const APPLIED: &str = "applied";
+pub(super) const SKIPPED: &str = "skipped";
+pub(super) const PLANNED: &str = "planned";
+pub(super) const FAILED: &str = "failed: ";
+
 /// Map of non-secret environment variables displayed in a [`Report`].
 pub type Env = BTreeMap<String, String>;
 
@@ -313,7 +319,7 @@ pub struct FixResult {
     pub id: String,
     /// Description of the repair action attempted.
     pub action: String,
-    /// Result of the repair attempt (for example `applied` or an error summary).
+    /// `applied`, `skipped`, `planned` for a dry run, or `failed: <reason>`.
     pub result: String,
 }
 
@@ -378,6 +384,8 @@ pub struct Report {
     pub checks: Vec<Check>,
     /// Optional list of repairs executed under `--fix`.
     pub fixes: Vec<FixResult>,
+    /// The command that text output names for applying the repairs.
+    pub fix_command: String,
 }
 
 impl Report {
@@ -389,8 +397,11 @@ impl Report {
         build: BuildInfo,
         install: InstallInfo,
     ) -> Self {
+        let name = name.into();
+        let fix_command = format!("{name} doctor --fix");
+
         return Self {
-            name: name.into(),
+            name,
             version: version.into(),
             build,
             install,
@@ -399,6 +410,7 @@ impl Report {
             env_secrets: EnvSecrets::new(),
             checks: Vec::new(),
             fixes: Vec::new(),
+            fix_command,
         };
     }
 
@@ -462,10 +474,14 @@ impl Report {
         };
     }
 
-    /// Returns `1` when at least one check failed, or `0` otherwise.
+    /// Returns `1` when at least one check or repair failed, or `0` otherwise.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if self.summary().fail > 0 {
+        let repair_failed = self
+            .fixes
+            .iter()
+            .any(|fix| return fix.result.starts_with(FAILED));
+        if self.summary().fail > 0 || repair_failed {
             return EXIT_ERROR;
         }
         return EXIT_OK;

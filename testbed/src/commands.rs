@@ -219,7 +219,7 @@ fn execute_matches(matches: &ArgMatches, ctx: &Context) -> Result<(), AppError> 
 fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
     if let Task::Doctor(args) = &cli.command {
         return doctor::diagnostics(version())?
-            .run(args)
+            .run_with(&doctor::options(args.options))
             .map_err(|failure| return AppError::Failure(Box::new(failure)));
     }
     if let Task::Layered(args) = &cli.command {

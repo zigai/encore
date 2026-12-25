@@ -10,7 +10,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use encore::doctor::{self, CheckSpec, ConfigPath, Doctor, Fix, NamedPath, Outcome, Paths, Repair};
+use encore::doctor::{
+    self, CheckSpec, ConfigPath, Doctor, Fix, NamedPath, Options, Outcome, Paths, Repair,
+};
 use encore::version::VersionInfo;
 use encore::xdg::{AppDir, Dirs, DirsError};
 
@@ -64,6 +66,38 @@ pub(super) fn load_config() -> Result<(), Box<dyn Error + Send + Sync>> {
         Err(error) => return Err(error.into()),
     }
     return Ok(());
+}
+
+/// The parsed flags, with what an application's global `--dry-run` would add.
+pub(super) fn options(mut parsed: Options) -> Options {
+    parsed.dry_run = env::var_os("TESTBED_DRY_RUN").is_some();
+    return parsed;
+}
+
+// A warning whose repair goes wrong as `TESTBED_REPAIR` says: it returns an error,
+// or succeeds without changing anything.
+fn with_broken_repair(app: Doctor) -> Doctor {
+    let Ok(mode) = env::var("TESTBED_REPAIR") else {
+        return app;
+    };
+    let status: fn(&'static str) -> Outcome = if mode == "useless" {
+        Outcome::fail
+    } else {
+        Outcome::warn
+    };
+    let action = format!("rebuild {}/index", env::var("HOME").unwrap_or_default());
+
+    return app.check(
+        CheckSpec::new("state.index", "State", move || {
+            return Ok(status("stale index"));
+        })
+        .repair(Repair::new(action, move || {
+            if mode == "useless" {
+                return Ok(());
+            }
+            return Err("disk\nfull\x1b[2J".into());
+        })),
+    );
 }
 
 /// Builds the checks without reading anything the application would load.
@@ -179,5 +213,8 @@ pub(super) fn diagnostics(version: VersionInfo) -> Result<Doctor, DirsError> {
         .network()
         .applicable(move || return configured),
     );
-    return Ok(app);
+    if let Ok(command) = env::var("TESTBED_FIX_COMMAND") {
+        app = app.fix_command(command);
+    }
+    return Ok(with_broken_repair(app));
 }

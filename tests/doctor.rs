@@ -1,6 +1,6 @@
 //! Integration tests for `encore::doctor`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
 use std::io;
@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Command};
+use clap::{Arg, ArgAction, Args, Command, FromArgMatches, Parser, Subcommand};
 
 use encore::cli::{EXIT_ERROR, EXIT_OK};
 use encore::doctor::{
@@ -794,7 +794,7 @@ fn after_repairs_rows_counts_and_exit_code_describe_the_new_state() {
             ("state.stuck", CheckStatus::Warn),
         ]
     );
-    assert_eq!(report.exit_code(), EXIT_OK);
+    assert_eq!(report.exit_code(), EXIT_ERROR);
     assert_eq!(report.verdict(), "No failures; 1 warning.");
     assert_eq!(report.automatic_fix_count(), 1);
     let results: Vec<(&str, &str)> = report
@@ -1187,4 +1187,117 @@ fn a_label_renames_the_text_row_and_nothing_else() {
     let value: Value = serde_json::from_str(&json).expect("JSON");
     assert_eq!(value["checks"][0]["id"], "rust.binary");
     assert_eq!(value["checks"][1]["needs"], "rust.binary");
+}
+
+#[test]
+fn a_dry_run_plans_the_repairs_that_wait_for_other_repairs() {
+    let first = Rc::new(Cell::new(true));
+    let second = Rc::new(Cell::new(true));
+    let fine = Rc::new(Cell::new(false));
+    let doctor = doctor()
+        .check(repairable("state.second", &second).needs("state.first"))
+        .check(repairable("state.first", &first))
+        // Its own check finds nothing, so there is nothing to plan.
+        .check(repairable("state.third", &fine).needs("state.first"));
+
+    let report = collect(
+        &doctor,
+        Options {
+            dry_run: true,
+            ..fix_options()
+        },
+    );
+
+    assert!(first.get() && second.get());
+    let planned: Vec<(&str, &str)> = report
+        .fixes
+        .iter()
+        .map(|fix| return (fix.id.as_str(), fix.result.as_str()))
+        .collect();
+    assert_eq!(
+        planned,
+        [("state.first", "planned"), ("state.second", "planned")]
+    );
+    // The rows still describe the present.
+    assert_eq!(
+        statuses(&report),
+        [
+            ("state.second", CheckStatus::Skip),
+            ("state.first", CheckStatus::Fail),
+            ("state.third", CheckStatus::Skip),
+        ]
+    );
+}
+
+#[test]
+fn an_optional_repair_runs_on_an_info_row_without_counting_as_a_problem() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let repair = |id: &'static str| {
+        let ran = Rc::clone(&ran);
+        return Repair::new(format!("build {id}"), move || {
+            ran.borrow_mut().push(id);
+            return Ok(());
+        });
+    };
+    let doctor = doctor()
+        .check(spec("state.optional", Outcome::info).repair(repair("optional").optional()))
+        .check(spec("state.plain", Outcome::info).repair(repair("plain")))
+        .check(spec("state.ok", Outcome::ok).repair(repair("ok").optional()));
+
+    let report = collect(&doctor, Options::default());
+    assert_eq!(report.automatic_fix_count(), 0);
+    let text = render_text(&report, &RenderOptions::plain());
+    assert_eq!(text.matches("fix: app doctor --fix").count(), 1, "{text}");
+    assert!(
+        text.contains("optional  done\n        fix: app doctor --fix\n"),
+        "{text}"
+    );
+
+    collect(&doctor, fix_options());
+    assert_eq!(*ran.borrow(), ["optional"]);
+}
+
+#[derive(Parser)]
+struct QuietApp {
+    #[arg(long, global = true)]
+    quiet: bool,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    task: QuietTask,
+}
+
+#[derive(Subcommand)]
+enum QuietTask {
+    Doctor(DoctorArgs),
+}
+
+#[test]
+fn doctor_takes_global_quiet_and_json_from_either_side() {
+    let runtime = || {
+        let global = |id: &'static str| {
+            return Arg::new(id)
+                .long(id)
+                .global(true)
+                .action(ArgAction::SetTrue);
+        };
+        return Command::new("app")
+            .arg(global("quiet"))
+            .arg(global("json"))
+            .subcommand(doctor().command());
+    };
+
+    for args in [
+        ["app", "--quiet", "--json", "doctor"],
+        ["app", "doctor", "--quiet", "--json"],
+    ] {
+        let QuietTask::Doctor(derived) = QuietApp::try_parse_from(args).expect("parses").task;
+        let matches = runtime().try_get_matches_from(args).expect("parses");
+        let built = matches.subcommand_matches("doctor").expect("doctor");
+        let built = DoctorArgs::<false, false>::from_arg_matches(built).expect("options");
+
+        for options in [derived.options, built.options] {
+            assert!(options.quiet && options.json, "{args:?}: {options:?}");
+        }
+    }
 }

@@ -8,7 +8,10 @@ use std::panic::{self, AssertUnwindSafe};
 use thiserror::Error;
 
 use super::command::Options;
-use super::report::{Check, CheckStatus, Fix, FixResult, InstallInfo, Paths, Report};
+use super::report::{
+    APPLIED, Check, CheckStatus, FAILED, Fix, FixResult, InstallInfo, PLANNED, Paths, Report,
+    SKIPPED,
+};
 use crate::term::{self, QuietPanics};
 use crate::version::VersionInfo;
 
@@ -93,10 +96,12 @@ impl From<Check> for Outcome {
     }
 }
 
-/// An automatic repair that `--fix` applies to a `warn` or `fail` row.
+/// An automatic repair that `--fix` applies to a `warn` or `fail` row, or to an
+/// `info` row when it is [`optional`](Repair::optional).
 pub struct Repair {
     action: String,
     destructive: bool,
+    optional: bool,
     apply: Box<dyn Fn() -> Result<(), BoxError>>,
 }
 
@@ -109,6 +114,7 @@ impl Repair {
         return Self {
             action: action.into(),
             destructive: false,
+            optional: false,
             apply: Box::new(apply),
         };
     }
@@ -120,6 +126,15 @@ impl Repair {
         self.destructive = true;
         return self;
     }
+
+    /// Lets `--fix` apply the repair to an `info` row too.
+    ///
+    /// The row shows the fix, but the closing hint does not count it.
+    #[must_use]
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        return self;
+    }
 }
 
 impl fmt::Debug for Repair {
@@ -128,6 +143,7 @@ impl fmt::Debug for Repair {
             .debug_struct("Repair")
             .field("action", &self.action)
             .field("destructive", &self.destructive)
+            .field("optional", &self.optional)
             .finish_non_exhaustive();
     }
 }
@@ -250,11 +266,14 @@ pub struct Doctor {
     paths: Paths,
     env: Vec<String>,
     secret_env: Vec<String>,
+    fix_command: Option<String>,
 }
 
+#[derive(Clone)]
 struct Row {
     check: Check,
-    repairable: bool,
+    // Whether `--fix` runs the check's repair on this finding.
+    repair_due: bool,
 }
 
 impl Doctor {
@@ -268,6 +287,7 @@ impl Doctor {
             paths: Paths::default(),
             env: Vec::new(),
             secret_env: Vec::new(),
+            fix_command: None,
         };
     }
 
@@ -299,6 +319,14 @@ impl Doctor {
         return self;
     }
 
+    /// Replaces `<name> doctor --fix` in the text report and the closing hint, for
+    /// an application that runs the doctor another way.
+    #[must_use]
+    pub fn fix_command(mut self, command: impl Into<String>) -> Self {
+        self.fix_command = Some(command.into());
+        return self;
+    }
+
     pub(super) fn has_repairs(&self) -> bool {
         return self.checks.iter().any(|spec| return spec.repair.is_some());
     }
@@ -309,6 +337,9 @@ impl Doctor {
 
     /// Runs the checks and, with [`Options::fix`], the repairs, asking for consent on
     /// standard error.
+    ///
+    /// With [`Options::dry_run`] as well, no repair runs: the report describes the
+    /// present state and lists as `planned` what would run if every repair worked.
     ///
     /// # Errors
     ///
@@ -352,52 +383,85 @@ impl Doctor {
         let mut report = self.header();
 
         if options.fix {
-            let mut changed: Vec<&str> = Vec::new();
-
-            for &(index, spec) in &order {
-                let after_repair = spec
-                    .needs
-                    .iter()
-                    .any(|id| return changed.contains(&id.as_str()));
-                if after_repair {
-                    let row = self.evaluate(spec, &rows, options.offline);
-                    if let Some(slot) = rows.get_mut(index) {
-                        *slot = row;
-                    }
-
-                    changed.push(&spec.id);
-                }
-
-                let Some(repair) = rows
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .filter(|row| return row.repairable && needs_attention(row.check.status))
-                    .and(spec.repair.as_ref())
-                else {
-                    continue;
-                };
-
-                let result = apply(&spec.id, repair, options, is_tty, reader, writer);
-                let attempted = result != "skipped";
-                report.fixes.push(FixResult {
-                    id: spec.id.clone(),
-                    action: repair.action.clone(),
-                    result,
-                });
-
-                if attempted {
-                    let row = self.evaluate(spec, &rows, options.offline);
-                    if let Some(slot) = rows.get_mut(index) {
-                        *slot = row;
-                    }
-
-                    changed.push(&spec.id);
-                }
-            }
+            report.fixes = if options.dry_run {
+                // Repairs a copy of the rows, as if every repair worked.
+                let mut assumed = rows.clone();
+                self.repair(&order, &mut assumed, options, is_tty, reader, writer)
+            } else {
+                self.repair(&order, &mut rows, options, is_tty, reader, writer)
+            };
         }
 
         report.checks = grouped(rows.into_iter().flatten().map(|row| return row.check));
         return Ok(report);
+    }
+
+    // Applies or, for a dry run, plans the due repairs, checking again what they change.
+    fn repair<R: BufRead, W: Write>(
+        &self,
+        order: &[(usize, &CheckSpec)],
+        rows: &mut [Option<Row>],
+        options: &Options,
+        is_tty: bool,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Vec<FixResult> {
+        let mut fixes = Vec::new();
+        let mut changed: Vec<&str> = Vec::new();
+
+        for &(index, spec) in order {
+            let after_repair = spec
+                .needs
+                .iter()
+                .any(|id| return changed.contains(&id.as_str()));
+            if after_repair {
+                let row = self.evaluate(spec, rows, options.offline);
+                if let Some(slot) = rows.get_mut(index) {
+                    *slot = row;
+                }
+
+                changed.push(&spec.id);
+            }
+
+            let Some(repair) = rows
+                .get(index)
+                .and_then(Option::as_ref)
+                .filter(|row| return row.repair_due)
+                .and(spec.repair.as_ref())
+            else {
+                continue;
+            };
+
+            let result = if options.dry_run {
+                PLANNED.to_owned()
+            } else {
+                apply(&spec.id, repair, options, is_tty, reader, writer)
+            };
+            let attempted = result != SKIPPED;
+            fixes.push(FixResult {
+                id: spec.id.clone(),
+                action: repair.action.clone(),
+                result,
+            });
+
+            if !attempted {
+                continue;
+            }
+            if options.dry_run {
+                if let Some(Some(row)) = rows.get_mut(index) {
+                    row.check.status = CheckStatus::Ok;
+                }
+            } else {
+                let row = self.evaluate(spec, rows, options.offline);
+                if let Some(slot) = rows.get_mut(index) {
+                    *slot = row;
+                }
+            }
+
+            changed.push(&spec.id);
+        }
+
+        return fixes;
     }
 
     fn header(&self) -> Report {
@@ -408,6 +472,10 @@ impl Doctor {
             InstallInfo::detect(),
         );
         report.paths = self.paths.clone();
+
+        if let Some(command) = &self.fix_command {
+            report.fix_command.clone_from(command);
+        }
 
         // Secrets first: a name registered both ways must not show its value.
         for name in &self.secret_env {
@@ -527,10 +595,14 @@ impl Doctor {
 }
 
 fn row(spec: &CheckSpec, outcome: Outcome) -> Row {
-    let repairable = outcome.repairable && spec.repair.is_some();
+    let repair_due = outcome.repairable
+        && spec.repair.as_ref().is_some_and(|repair| {
+            return needs_attention(outcome.status)
+                || repair.optional && outcome.status == CheckStatus::Info;
+        });
     let mut fix = outcome.fix;
 
-    if repairable && needs_attention(outcome.status) {
+    if repair_due {
         fix.get_or_insert(Fix {
             manual: None,
             command: None,
@@ -552,7 +624,7 @@ fn row(spec: &CheckSpec, outcome: Outcome) -> Row {
             needs: None,
             fix,
         },
-        repairable,
+        repair_due,
     };
 }
 
@@ -651,8 +723,8 @@ fn apply<R: BufRead, W: Write>(
         let interactive = is_tty && !options.json;
         match term::confirm_with_io(&prompt, options.yes, interactive, reader, writer) {
             Ok(true) => {}
-            Ok(false) => return "skipped".to_owned(),
-            Err(error) => return format!("failed: {error}"),
+            Ok(false) => return SKIPPED.to_owned(),
+            Err(error) => return format!("{FAILED}{error}"),
         }
     }
 
@@ -661,8 +733,8 @@ fn apply<R: BufRead, W: Write>(
     }
 
     return match isolate(&repair.apply) {
-        Ok(Ok(())) => "applied".to_owned(),
-        Ok(Err(error)) => format!("failed: {error}"),
-        Err(panic) => format!("failed: repair panicked: {panic}"),
+        Ok(Ok(())) => APPLIED.to_owned(),
+        Ok(Err(error)) => format!("{FAILED}{error}"),
+        Err(panic) => format!("{FAILED}repair panicked: {panic}"),
     };
 }

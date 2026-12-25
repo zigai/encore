@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Stdio;
 
+use clap::Args as _;
 use clap::{
     Arg, ArgAction, ArgMatches, Command, CommandFactory, Parser, Subcommand, ValueEnum,
     value_parser,
@@ -17,6 +18,7 @@ use clap::{
 use encore::cli::PrepareOptions;
 #[cfg(feature = "completion")]
 use encore::completion::Completion;
+use encore::doctor::DoctorArgs;
 use encore::run::{App, Failure};
 use encore::testing::{Contract, Rule, Violation};
 use encore::version::VersionInfo;
@@ -768,4 +770,33 @@ fn prepare_options_change_which_root_is_a_bare_group() {
     Contract::new(factory)
         .prepare_options(PrepareOptions::new().default_action_root(true))
         .assert();
+}
+
+#[test]
+fn accepts_doctor_flags_beside_global_flags_of_the_same_value() {
+    for short in [None, Some('q')] {
+        Contract::new(move || {
+            let mut quiet = switch("quiet").global(true);
+            if let Some(short) = short {
+                quiet = quiet.short(short);
+            }
+            let doctor = DoctorArgs::<true, true>::augment_args(Command::new("doctor"));
+            return app()
+                .arg(quiet)
+                .arg(switch("json").global(true))
+                .subcommand(doctor);
+        })
+        .assert();
+    }
+}
+
+#[test]
+fn a_doctor_flag_written_by_the_app_still_may_not_shadow_a_global_one() {
+    let found = violations(|| {
+        return app()
+            .arg(switch("quiet").global(true))
+            .subcommand(command("doctor").arg(switch("quiet")));
+    });
+
+    assert_only(&found, Rule::ShadowedGlobalFlag, "app doctor");
 }

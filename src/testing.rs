@@ -17,7 +17,7 @@ use std::fmt;
 use std::iter;
 use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, Command, Id};
 
 use crate::cli::{
     CODE_INVALID_ARGUMENT, CODE_MISSING_SUBCOMMAND, CommandTreeError, EXIT_OK, EXIT_USAGE,
@@ -26,6 +26,7 @@ use crate::cli::{
 };
 #[cfg(feature = "completion")]
 use crate::completion;
+use crate::doctor::is_own_arg as is_doctor_arg;
 use crate::width::escape_sequence_len;
 
 const UNKNOWN_FLAG: &str = "--encore-nonexistent-flag";
@@ -220,7 +221,7 @@ impl<F: Fn() -> Command> Contract<F> {
         collect_nodes(root, &mut nodes);
 
         let mut report = Report::default();
-        check_command_tree(&prepared, &mut report);
+        check_command_tree(&hide_shared_doctor_args(&prepared, &[]), &mut report);
         let has_top_level_doctor = prepared.find_subcommand("doctor").is_some();
         let host = HostPaths::detect();
 
@@ -671,6 +672,32 @@ fn collect_nodes<'cmd>(node: Node<'cmd>, nodes: &mut Vec<Node<'cmd>>) {
     }
 }
 
+// The doctor's flags that share their value with a global flag are not flags of
+// their own, so the short-flag rules must not see them.
+fn hide_shared_doctor_args(command: &Command, inherited: &[&Id]) -> Command {
+    let mut globals = inherited.to_vec();
+    globals.extend(
+        command
+            .get_arguments()
+            .filter(|arg| return arg.is_global_set())
+            .map(Arg::get_id),
+    );
+
+    let mut hidden = command.clone();
+    let shared = command
+        .get_arguments()
+        .filter(|arg| return is_doctor_arg(arg) && inherited.contains(&arg.get_id()));
+    for arg in shared {
+        hidden = hidden.mut_arg(arg.get_id(), |arg| return arg.hide(true));
+    }
+    for sub in command.get_subcommands() {
+        hidden = hidden.mut_subcommand(sub.get_name(), |_| {
+            return hide_shared_doctor_args(sub, &globals);
+        });
+    }
+    return hidden;
+}
+
 fn check_command_tree(prepared: &Command, report: &mut Report) {
     let Err(errors) = validate_command_tree(prepared) else {
         return;
@@ -736,7 +763,9 @@ fn check_flags(node: &Node<'_>, report: &mut Report) {
             return global.get_id() == declared.get_id()
                 || (global.get_long().is_some() && global.get_long() == declared.get_long());
         });
-        if shadowed.is_some() {
+        let shares_value = is_doctor_arg(declared)
+            && shadowed.is_some_and(|global| return global.get_id() == declared.get_id());
+        if shadowed.is_some() && !shares_value {
             report.add(
                 label,
                 Rule::ShadowedGlobalFlag,
