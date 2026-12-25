@@ -12,6 +12,8 @@ pub mod editor;
 pub mod files;
 #[cfg(feature = "log-writer")]
 pub mod log_writer;
+#[cfg(feature = "logs")]
+pub mod logs;
 pub mod pager;
 pub mod process;
 #[cfg(feature = "progress")]

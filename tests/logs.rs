@@ -1,0 +1,788 @@
+//! Integration tests for `encore::logs`.
+
+#![cfg(all(unix, feature = "logs"))]
+
+#[path = "logs/clear.rs"]
+mod clear;
+#[path = "logs/follow.rs"]
+mod follow;
+#[path = "logs/journal.rs"]
+mod journal;
+#[path = "support/pty.rs"]
+mod pty;
+#[path = "logs/time.rs"]
+mod time;
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use encore::cli::{ParseOutcome, parse_from};
+use encore::logs::{self, Console, Error, Layout, LogFile, Source, Spec};
+use pty::{Reaped, scenario, scenario_command};
+use tempfile::TempDir;
+
+/// 2026-03-10T12:00:00Z
+fn now() -> SystemTime {
+    return UNIX_EPOCH + Duration::from_secs(1_773_144_000);
+}
+
+fn layout() -> Layout {
+    return Layout::new().components().clear().now(now());
+}
+
+struct Run {
+    result: Result<(), Error>,
+    out: String,
+    err: String,
+}
+
+impl Run {
+    #[track_caller]
+    fn lines(&self) -> Vec<&str> {
+        assert!(self.result.is_ok(), "{:?}", self.result);
+        return self.out.lines().collect();
+    }
+
+    /// The exit code and message of a failed run.
+    #[track_caller]
+    fn failure(&self) -> (i32, String) {
+        let err = self.result.as_ref().expect_err("the run must fail");
+        return (err.exit_code(), err.to_string());
+    }
+}
+
+#[derive(Default)]
+struct Terminal {
+    input: &'static str,
+    input_terminal: bool,
+    output_terminal: bool,
+    width: usize,
+}
+
+fn run_on(layout: &Layout, source: &Source, args: &[&str], terminal: &Terminal) -> Run {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = terminal.input.as_bytes();
+
+    let matches = layout
+        .command()
+        .try_get_matches_from([&["logs"], args].concat())
+        .expect("arguments parse");
+    let result = layout.request(&matches).and_then(|request| {
+        let mut console = Console::new(&mut input, &mut out, &mut err)
+            .input_terminal(terminal.input_terminal)
+            .output_terminal(terminal.output_terminal);
+        if terminal.width > 0 {
+            console = console.width(terminal.width);
+        }
+        return request.run(source, &mut console);
+    });
+
+    return Run {
+        result,
+        out: String::from_utf8(out).expect("utf-8 output"),
+        err: String::from_utf8(err).expect("utf-8 warnings"),
+    };
+}
+
+fn run(source: &Source, args: &[&str]) -> Run {
+    return run_on(&layout(), source, args, &Terminal::default());
+}
+
+fn entry(time: &str, level: &str, message: &str) -> String {
+    return format!("{{\"time\":\"{time}\",\"level\":\"{level}\",\"msg\":\"{message}\"}}\n");
+}
+
+/// An entry at `second` past 2026-03-10T11:00.
+fn at(second: u32, level: &str, message: &str) -> String {
+    return entry(&format!("2026-03-10T11:00:{second:02}Z"), level, message);
+}
+
+fn log_in(directory: &TempDir, content: &str) -> (PathBuf, Source) {
+    let path = directory.path().join("app.log");
+    fs::write(&path, content).expect("write");
+    let source = Source::file(LogFile::new(&path));
+    return (path, source);
+}
+
+/// The messages of the printed records, which are the last word of each line.
+#[track_caller]
+fn messages(run: &Run) -> Vec<String> {
+    return run
+        .lines()
+        .iter()
+        .map(|line| return line.split(' ').next_back().unwrap_or_default().to_owned())
+        .collect();
+}
+
+#[test]
+fn filters_apply_before_the_last_records_are_taken() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut content = at(1, "error", "first") + &at(2, "error", "second");
+    content += &at(3, "error", "third");
+    for second in 4..30 {
+        content += &at(second, "info", "noise");
+    }
+    let (_, source) = log_in(&directory, &content);
+
+    for args in [
+        ["-l", "error", "-n", "2"],
+        ["--grep", "error", "--lines", "2"],
+        ["--until", "2026-03-10T11:00:03Z", "-n", "2"],
+    ] {
+        assert_eq!(
+            messages(&run(&source, &args)),
+            ["second", "third"],
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn every_filter_selects_the_records_it_names() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let content = concat!(
+        "{\"level\":\"info\",\"component\":\"Sync\",\"msg\":\"pull\",\"code\":7}\n",
+        "{\"level\":\"warning\",\"subsystem\":\"api\",\"msg\":\"Slow\",\"user\":\"ada\"}\n",
+        "{\"severity\":50,\"component\":\"store\",\"msg\":\"disk\",\"user\":\"bob\"}\n",
+        "{\"msg\":\"bare\"}\n",
+    );
+    let (_, source) = log_in(&directory, content);
+    let selected = |args: &[&str]| {
+        let run = run(&source, &[args, &["--json"]].concat());
+        return run
+            .lines()
+            .iter()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).expect("json");
+                return record["msg"].as_str().expect("msg").to_owned();
+            })
+            .collect::<Vec<_>>();
+    };
+
+    assert_eq!(selected(&["-l", "WARNING"]), ["Slow", "disk"]);
+    assert_eq!(selected(&["-c", "sync,API"]), ["pull", "Slow"]);
+    assert_eq!(
+        selected(&[
+            "-c",
+            "sync",
+            "-c",
+            "api",
+            "--exclude-component",
+            "SYNC,store"
+        ]),
+        ["Slow"]
+    );
+    assert_eq!(selected(&["--field", "code=7"]), ["pull"]);
+    assert_eq!(
+        selected(&["--field", "user!=ada"]),
+        ["pull", "disk", "bare"]
+    );
+    assert_eq!(
+        selected(&["--field", "user!=ada", "--field", "level=error"]),
+        ["disk"]
+    );
+    assert_eq!(selected(&["-g", "slow"]), Vec::<String>::new());
+    assert_eq!(selected(&["-g", "slow", "-i"]), ["Slow"]);
+    assert_eq!(selected(&["-g", "user=(ada|bob)"]), ["Slow", "disk"]);
+    assert_eq!(
+        selected(&["-g", "^(pull|bare)$|store", "--invert-match"]),
+        ["Slow"]
+    );
+}
+
+#[test]
+fn rotated_files_come_first_and_components_merge_by_time() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path();
+    fs::write(path.join("sync.log.10"), at(1, "info", "oldest")).expect("write");
+    fs::write(path.join("sync.log.2"), at(3, "info", "older")).expect("write");
+    // The last line of a rotated file counts although nothing ends it.
+    fs::write(path.join("sync.log.1"), at(5, "info", "old").trim_end()).expect("write");
+    fs::write(
+        path.join("sync.log"),
+        at(7, "info", "new") + "{\"msg\":\"untimed\"}\n",
+    )
+    .expect("write");
+    fs::write(
+        path.join("api.log"),
+        at(2, "info", "a2") + &at(6, "info", "a6") + &at(8, "info", "a8"),
+    )
+    .expect("write");
+    let source = Source::files([
+        LogFile::new(path.join("sync.log")).component("sync"),
+        LogFile::new(path.join("api.log")).component("api"),
+    ]);
+
+    assert_eq!(
+        messages(&run(&source, &["-a"])),
+        ["oldest", "a2", "older", "old", "a6", "new", "untimed", "a8"]
+    );
+    assert_eq!(
+        messages(&run(&source, &["-n", "4"])),
+        ["a6", "new", "untimed", "a8"]
+    );
+    assert_eq!(
+        messages(&run(&source, &["-c", "api", "-n", "2"])),
+        ["a6", "a8"]
+    );
+}
+
+#[test]
+fn a_half_written_line_is_not_shown() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, source) = log_in(&directory, &(at(1, "info", "whole") + "{\"msg\":\"ha"));
+    let shown = run(&source, &[]);
+    assert_eq!(messages(&shown), ["whole"]);
+    assert_eq!(shown.err, "");
+
+    fs::write(&path, "complete line\nhalf a li").expect("write");
+    let plain = source.plain_text();
+    assert_eq!(run(&plain, &[]).lines(), ["complete line"]);
+
+    // A whole record whose writer left out the newline is not half a line.
+    fs::write(&path, at(1, "info", "unended").trim_end()).expect("write");
+    assert_eq!(messages(&run(&plain, &[])), ["unended"]);
+}
+
+#[test]
+fn bad_lines_are_reported_and_skipped_without_stopping() {
+    const CAP: usize = 4 * 1024 * 1024;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let sized = |length: usize, message: &str| {
+        let frame = format!("{{\"msg\":\"{message}\",\"pad\":\"\"}}");
+        let pad = "x".repeat(length - frame.len());
+        return format!("{{\"msg\":\"{message}\",\"pad\":\"{pad}\"}}\n").into_bytes();
+    };
+
+    let mut content = sized(CAP, "at-cap");
+    content.extend(sized(CAP + 1, "over-cap"));
+    content.extend(b"{\"msg\":\"\xff\"}\n");
+    content.extend(b"not json\n");
+    content.extend(b"{\"msg\":\"a\"} trailing\n");
+    content.extend(b"[1]\n");
+    content.extend(at(1, "info", "after").into_bytes());
+    let path = directory.path().join("app.log");
+    fs::write(&path, content).expect("write");
+
+    let shown = run(&Source::file(LogFile::new(&path)), &["--json"]);
+
+    let lengths: Vec<usize> = shown.lines().iter().map(|line| return line.len()).collect();
+    assert_eq!(lengths, [CAP, at(1, "info", "after").len() - 1]);
+    let warnings: Vec<&str> = shown.err.lines().collect();
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        format!(
+            "warning: skipped {}:2 (exceeds 4194304-byte record cap)",
+            path.display()
+        )
+    );
+    assert!(
+        warnings[1].ends_with(":3 (malformed JSON record)"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn viewing_and_path_create_nothing_and_succeed_without_a_log() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("state/demo/app.log");
+    let source = Source::file(LogFile::new(&path));
+
+    for args in [&["-a"][..], &[], &["--json"]] {
+        let shown = run(&source, args);
+        assert!(shown.lines().is_empty(), "{args:?}");
+        assert_eq!(shown.err, "", "{args:?}");
+    }
+    let text = run(&source, &["path"]);
+    assert_eq!(text.lines(), [path.display().to_string()]);
+    let json = run(&source, &["path", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json.out).expect("json"),
+        serde_json::json!({ "path": path })
+    );
+    // `--json` before the subcommand means the same.
+    assert_eq!(run(&source, &["--json", "path"]).out, json.out);
+    assert!(!directory.path().join("state").exists());
+
+    let several = Source::files([
+        LogFile::new("/logs/sync.log").component("sync"),
+        LogFile::new("/logs/api.log"),
+    ]);
+    assert_eq!(
+        run(&several, &["path"]).lines(),
+        ["sync: /logs/sync.log", "api: /logs/api.log"]
+    );
+    let json = run(&several, &["path", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json.out).expect("json"),
+        serde_json::json!({ "sync": "/logs/sync.log", "api": "/logs/api.log" })
+    );
+}
+
+#[test]
+fn records_cannot_forge_lines_or_send_escapes() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let hostile = "\\n\\u001b[2J\\u0007\\r\\t\\u009b\\u202e";
+    let content = format!(
+        "{{\"time\":\"{hostile}\",\"level\":\"{hostile}\",\"component\":\"c{hostile}\",\
+         \"msg\":\"m{hostile}\",\"k{hostile}\":\"v{hostile}\",\"list\":[\"{hostile}\"]}}\n"
+    );
+    let (path, source) = log_in(&directory, &content);
+    let checked = |source: &Source| {
+        let shown = run(source, &["-v"]);
+        let lines = shown.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            !lines[0]
+                .chars()
+                .any(|ch| return ch.is_control() || ch == '\u{202e}'),
+            "{lines:?}"
+        );
+        return lines[0].to_owned();
+    };
+
+    let line = checked(&source);
+    assert!(line.contains("m\\n\\x1b[2J"), "{line:?}");
+
+    fs::write(&path, "text\x1b]0;title\x07\u{202e}\n").expect("write");
+    checked(&source.plain_text());
+}
+
+#[test]
+fn json_output_is_the_stored_record_without_color_or_text() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let stored = [
+        r#"{"z":1,"msg":"b\u0041","a":123456789012345678901234567890,"level":"info"}"#,
+        r#"{"msg":"spaced" , "list":[ 1.50, {}, [] ], "s":"{\"},:"}"#,
+    ];
+    let path = directory.path().join("sync.log");
+    fs::write(&path, format!("{}\r\n{}\n", stored[0], stored[1])).expect("write");
+    let other = directory.path().join("api.log");
+    fs::write(&other, "").expect("write");
+    let source = Source::files([
+        LogFile::new(&path).component("sync"),
+        LogFile::new(&other).component("api"),
+    ]);
+    let terminal = Terminal {
+        output_terminal: true,
+        width: 20,
+        ..Terminal::default()
+    };
+
+    let compact = run_on(&layout(), &source, &["--json"], &terminal);
+    assert_eq!(compact.out, format!("{}\n{}\n", stored[0], stored[1]));
+
+    let pretty = run_on(&layout(), &source, &["--json", "--pretty"], &terminal);
+    let expected = r#"{
+  "z": 1,
+  "msg": "b\u0041",
+  "a": 123456789012345678901234567890,
+  "level": "info"
+}
+{
+  "msg": "spaced",
+  "list": [
+    1.50,
+    {},
+    []
+  ],
+  "s": "{\"},:"
+}
+"#;
+    assert_eq!(pretty.out, expected);
+
+    fs::write(&path, "plain words\n").expect("write");
+    let normalized = run_on(&layout(), &source.plain_text(), &["--json"], &terminal);
+    assert_eq!(
+        normalized.out,
+        "{\"component\":\"sync\",\"message\":\"plain words\"}\n"
+    );
+}
+
+#[test]
+fn text_lines_follow_the_standard_layout() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let content = concat!(
+        "{\"time\":\"2026-03-10T11:59:58Z\",\"level\":\"info\",\"component\":\"daemon\",",
+        "\"msg\":\"started\",\"worker\":\"sync\",\"pid\":4120,\"empty\":\"\",\"none\":null}\n",
+        "{\"ts\":1773143880,\"lvl\":\"warn\",\"message\":\"falling back\",\"a\":\"x y\",",
+        "\"duration_ms\":1400,\"code\":\"disk=full\",\"error\":\"say \\\"no\\\"\"}\n",
+        "{\"@timestamp\":1773057600000,\"event\":\"old\",\"duration_us\":12000}\n",
+    );
+    let (_, source) = log_in(&directory, content);
+
+    assert_eq!(
+        run(&source, &["--utc"]).lines(),
+        [
+            "2026-03-10 11:59:58 INFO  daemon: started worker=sync",
+            "2026-03-10 11:58:00 WARN  falling back error=\"say \\\"no\\\"\" code=\"disk=full\" duration_ms=1.4s a=\"x y\"",
+            "2026-03-09 12:00:00 INFO  old duration_us=12ms",
+        ]
+    );
+    let verbose = run(&source, &["--utc", "-v", "-g", "started"]);
+    assert_eq!(
+        verbose.lines(),
+        ["11:59:58 INFO  daemon: started empty=\"\" none=null pid=4120 worker=sync"]
+    );
+
+    // Only a finite run over today's records leaves the date out.
+    let today = run(&source, &["--utc", "-n", "3", "--since", "1h"]);
+    assert!(today.lines()[0].starts_with("11:59:58 "), "{}", today.out);
+    let all = run(&source, &["--utc", "-a", "--since", "1h"]);
+    assert!(all.lines()[0].starts_with("2026-03-10 "), "{}", all.out);
+
+    let relative = run(&source, &["--relative"]);
+    let ages: Vec<&str> = relative
+        .lines()
+        .iter()
+        .map(|line| return line.get(..10).expect("age"))
+        .collect();
+    assert_eq!(ages, ["  just now", "    2m ago", "    1d ago"]);
+}
+
+#[test]
+fn terminals_get_wrapping_and_pipes_do_not() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let content = at(1, "info", "alpha beta gamma delta epsilon zeta");
+    let (_, source) = log_in(&directory, &content);
+    let terminal = Terminal {
+        output_terminal: true,
+        width: 34,
+        ..Terminal::default()
+    };
+    let plain = "2026-03-10 11:00:01 INFO  alpha beta gamma delta epsilon zeta";
+
+    let wrapped = run_on(&layout(), &source, &["--utc", "-a", "--no-wrap"], &terminal);
+    assert_eq!(strip_color(&wrapped.out), format!("{plain}\n"));
+    assert_eq!(run(&source, &["--utc", "-a"]).out, format!("{plain}\n"));
+
+    let wrapped = run_on(&layout(), &source, &["--utc", "-a"], &terminal);
+    // The body keeps at least 16 columns, right of the time and level.
+    let indent = " ".repeat(26);
+    assert_eq!(
+        strip_color(&wrapped.out),
+        format!(
+            "2026-03-10 11:00:01 INFO  alpha beta gamma\n{indent}delta epsilon\n{indent}zeta\n"
+        )
+    );
+}
+
+fn strip_color(text: &str) -> String {
+    let mut parts = text.split('\x1b');
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        plain += part.split_once('m').map_or(part, |(_, rest)| return rest);
+    }
+    return plain;
+}
+
+#[test]
+fn invalid_flags_fail_with_the_standard_message_before_any_file_is_opened() {
+    // Reading a directory as a log fails, so a usage error shows nothing was opened.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let source = Source::file(LogFile::new(directory.path()));
+    assert_eq!(run(&source, &[]).failure().0, 1);
+
+    let count = "invalid line count: expected an integer from 0 to 100000";
+    let level = "invalid log level: expected trace, debug, info, warn, or error";
+    let component = "invalid component filter: component name cannot be empty";
+    let field = "invalid field filter: expected key=value or key!=value";
+    let human = "--verbose, --relative, and --no-wrap cannot be used with --json";
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--all", "--lines", "5"],
+            "--all and --lines cannot be used together",
+        ),
+        (
+            &["-a", "-n", "50"],
+            "--all and --lines cannot be used together",
+        ),
+        (
+            &["--watch", "--until", "1h"],
+            "--watch and --until cannot be used together",
+        ),
+        (
+            &["--relative", "--utc"],
+            "--relative and --utc cannot be used together",
+        ),
+        (&["--pretty"], "--pretty requires --json"),
+        (&["--json", "--verbose"], human),
+        (&["--json", "--relative"], human),
+        (&["--json", "--no-wrap"], human),
+        (&["--ignore-case"], "--ignore-case requires --grep"),
+        (&["--invert-match"], "--invert-match requires --grep"),
+        (&["--lines", "-1"], count),
+        (&["--lines", "1.5"], count),
+        (&["--lines", "many"], count),
+        (&["--lines", ""], count),
+        (&["--lines", "100001"], count),
+        (&["--level", "loud"], level),
+        (&["--level", "fatal"], level),
+        (
+            &["--since", "1h", "--until", "2h"],
+            "invalid time filter: --since must not be after --until",
+        ),
+        (&["--component", ""], component),
+        (&["--component", "a,,b"], component),
+        (&["--exclude-component", " "], component),
+        (&["--field", "key"], field),
+        (&["--field", "=value"], field),
+        (&["--field", "!=value"], field),
+        (&["--grep", "("], "invalid grep pattern: unclosed group"),
+        (
+            &["--grep", ""],
+            "invalid grep pattern: pattern cannot be empty",
+        ),
+        (
+            &["-n", "1", "path"],
+            "flags before 'path' are not accepted; pass them after it",
+        ),
+    ];
+
+    for (args, message) in cases {
+        let shown = run(&source, args);
+        assert_eq!(shown.failure(), (2, (*message).to_owned()), "{args:?}");
+        assert_eq!((shown.out.as_str(), shown.err.as_str()), ("", ""));
+    }
+    for args in [&["-n", "100000"][..], &["-n", "0"], &["-l", "Warning"]] {
+        let shown = run(&Source::files([]), args);
+        assert!(shown.result.is_ok(), "{args:?}: {:?}", shown.result);
+    }
+}
+
+struct ClosedPipe;
+
+impl Write for ClosedPipe {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+}
+
+#[test]
+fn a_closed_pipe_ends_every_output_quietly() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = log_in(&directory, &at(1, "info", "one"));
+    let layout = layout();
+
+    // Following would go on forever if the closed pipe did not end it.
+    for args in [
+        &["-a"][..],
+        &["-w"],
+        &["--json"],
+        &["path"],
+        &["path", "--json"],
+    ] {
+        let matches = layout
+            .command()
+            .try_get_matches_from([&["logs"], args].concat())
+            .expect("arguments parse");
+        let request = layout.request(&matches).expect("request");
+        let mut input = io::empty();
+        let mut err = Vec::new();
+        let mut out = ClosedPipe;
+        let mut console = Console::new(&mut input, &mut out, &mut err);
+
+        let result = request.run(&source, &mut console);
+
+        assert!(result.is_ok(), "{args:?}: {result:?}");
+        assert!(err.is_empty(), "{args:?}");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Demo;
+
+impl Spec for Demo {
+    fn layout() -> Layout {
+        return Layout::new()
+            .component_files()
+            .clear()
+            .inherited_json()
+            .without_short('c');
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "demo", about = "Demo tool")]
+struct DemoCli {
+    /// Emit JSON
+    #[arg(long, global = true)]
+    json: bool,
+    /// Config file
+    #[arg(short, long, global = true)]
+    config: Option<String>,
+    #[command(subcommand)]
+    command: DemoCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum DemoCommand {
+    Logs(logs::Args<Demo>),
+}
+
+fn demo(args: &[&str]) -> Result<logs::Request, String> {
+    return match parse_from::<DemoCli, _, _>([&["demo"], args].concat()) {
+        ParseOutcome::Parsed(cli) => {
+            let DemoCommand::Logs(logs) = cli.command;
+            logs.request().map_err(|err| return err.to_string())
+        }
+        ParseOutcome::Exit(output) => Err(format!(
+            "{}\n{}{}",
+            output.exit_code, output.stdout, output.stderr
+        )),
+    };
+}
+
+#[test]
+fn derive_commands_run_bare_with_the_global_flags_of_the_app() {
+    assert!(!demo(&["logs"]).expect("bare logs").is_json());
+    assert!(demo(&["--json", "logs"]).expect("global json").is_json());
+    assert!(demo(&["logs", "path", "--json"]).expect("path").is_json());
+    assert!(demo(&["logs", "clear", "--component", "a", "-y"]).is_ok());
+    demo(&["-c", "x.toml", "logs", "--component", "a"]).expect("the global flag keeps -c");
+    assert_eq!(
+        demo(&["logs", "--pretty"]).expect_err("validated"),
+        "--pretty requires --json"
+    );
+
+    let help = demo(&["logs", "--help"]).expect_err("help");
+    assert!(help.starts_with("0\n"), "{help}");
+    let position = |text: &str| {
+        return help
+            .find(text)
+            .unwrap_or_else(|| panic!("{text} in {help}"));
+    };
+    let headings = ["\nFlags:", "\nFilter Flags:", "\nOutput Flags:"];
+    assert!(headings.map(position).is_sorted(), "{help}");
+    assert!(position("--help") < position("\nFilter Flags:"), "{help}");
+    assert!(!help.contains("-h,"), "{help}");
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn the_command_meets_the_cli_contract() {
+    use clap::CommandFactory;
+    use encore::testing::Contract;
+
+    Contract::new(DemoCli::command).skip_version().assert();
+    Contract::new(|| {
+        let layout = Layout::new().components().clear();
+        return clap::Command::new("demo")
+            .about("Demo tool")
+            .subcommand(layout.command());
+    })
+    .skip_version()
+    .assert();
+}
+
+/// Body of the child processes, which need their own environment.
+#[test]
+fn logs_scenario() {
+    let Some(scenario) = scenario() else {
+        return;
+    };
+    match scenario.as_str() {
+        "view" => view_from_environment(),
+        other => panic!("unknown scenario {other}"),
+    }
+}
+
+/// Runs `logs` with the arguments and source named by the environment.
+fn view_from_environment() {
+    // An underscore stands for a space inside one argument.
+    let args = env::var("LOGS_ARGS")
+        .expect("arguments")
+        .replace('_', "\u{1f}");
+    let args: Vec<String> = args
+        .split_whitespace()
+        .map(|arg| return arg.replace('\u{1f}', " "))
+        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let source = env::var_os("LOGS_FILE").map_or_else(
+        || return Source::journal(logs::Journal::unit("demo.service").user()),
+        |path| return Source::file(LogFile::new(path)),
+    );
+    let terminal = Terminal {
+        output_terminal: env::var_os("LOGS_TERMINAL").is_some(),
+        width: 200,
+        ..Terminal::default()
+    };
+    let layout = layout();
+    let ran = if args.contains(&"-w") {
+        journal::follow_until(&layout, &source, &args, "after-handoff")
+    } else {
+        run_on(&layout, &source, &args, &terminal)
+    };
+
+    let failure = ran.result.err().map(|err| {
+        return format!("failed {}: {err}", err.exit_code());
+    });
+    // Markers keep the output apart from that of the test harness.
+    println!(
+        "\n<out>{}</out><err>{}{}</err>",
+        ran.out,
+        ran.err,
+        failure.unwrap_or_default()
+    );
+}
+
+/// Runs the scenario in a child with `variables` and returns its output and errors.
+fn in_child(args: &str, variables: &[(&str, &Path)]) -> (String, String) {
+    let mut command = scenario_command("logs_scenario", "view");
+    command.env("LOGS_ARGS", args).env_remove("NO_COLOR");
+    command.env_remove("CLICOLOR_FORCE").env("TERM", "xterm");
+    for (name, value) in variables {
+        command.env(name, value);
+    }
+    let directory = tempfile::tempdir().expect("tempdir");
+    let output = directory.path().join("stdout");
+    command.stdout(fs::File::create(&output).expect("create"));
+    let mut child = Reaped(command.spawn().expect("spawn"));
+    assert!(child.wait().success());
+
+    let text = fs::read_to_string(output).expect("read");
+    let part = |name: &str| {
+        let (_, rest) = text.split_once(&format!("<{name}>")).expect("start");
+        let (part, _) = rest.split_once(&format!("</{name}>")).expect("end");
+        return part.to_owned();
+    };
+    return (part("out"), part("err"));
+}
+
+#[test]
+fn color_follows_the_environment_before_the_terminal() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, _) = log_in(&directory, &at(1, "error", "boom"));
+    let colored = |args: &str, extra: &[(&str, &str)]| {
+        let mut variables: Vec<(&str, &Path)> = vec![("LOGS_FILE", &path)];
+        variables.extend(
+            extra
+                .iter()
+                .map(|(name, value)| return (*name, Path::new(value))),
+        );
+        let (out, _) = in_child(args, &variables);
+        assert!(out.contains("boom"), "{out:?}");
+        return out.contains('\x1b');
+    };
+    let terminal = ("LOGS_TERMINAL", "1");
+    let forced = ("CLICOLOR_FORCE", "1");
+
+    assert!(!colored("-a", &[]));
+    assert!(colored("-a", &[terminal]));
+    assert!(colored("-a", &[forced]));
+    assert!(!colored("-a", &[("CLICOLOR_FORCE", "0")]));
+    assert!(!colored("-a", &[forced, ("NO_COLOR", "1")]));
+    assert!(colored("-a", &[terminal, ("NO_COLOR", "")]));
+    assert!(!colored("-a", &[terminal, forced, ("TERM", "dumb")]));
+    assert!(!colored("-a --json", &[terminal, forced]));
+}

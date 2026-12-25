@@ -23,6 +23,7 @@ include = [
 [features]
 default = []
 testing = []
+logs = ["dep:jiff", "dep:regex"]
 progress = []
 log-writer = ["dep:jiff"]
 completion = ["dep:clap_complete"]
@@ -31,6 +32,7 @@ completion = ["dep:clap_complete"]
 clap = { version = "4", features = ["derive", "env", "wrap_help", "string"] }
 clap_complete = { version = "4.5.58", optional = true }
 jiff = { version = "1", optional = true }
+regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

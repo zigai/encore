@@ -1,0 +1,47 @@
+use std::path::{Path, PathBuf};
+
+use super::Error;
+use super::fs::{Access, Directory, backups};
+use super::source::LogFile;
+
+// Empties each active file in place, so that writers keep their file, and only then
+// removes its rotated backups. Returns what was emptied or removed.
+pub(super) fn clear(files: &[&LogFile]) -> Result<Vec<PathBuf>, Error> {
+    let mut cleared = Vec::new();
+
+    for file in files {
+        let path = file.path();
+        let failed = |action: &'static str, path: &Path, source| {
+            return Error::File {
+                action,
+                path: path.to_path_buf(),
+                source,
+            };
+        };
+        let Some(directory) =
+            Directory::containing(path).map_err(|err| return failed("clear", path, err))?
+        else {
+            continue;
+        };
+
+        let active = directory
+            .open(path, Access::Write)
+            .map_err(|err| return failed("clear", path, err))?;
+        if let Some(active) = active {
+            active
+                .set_len(0)
+                .map_err(|err| return failed("clear", path, err))?;
+            cleared.push(path.to_path_buf());
+        }
+
+        for backup in backups(path).map_err(|err| return failed("list backups of", path, err))? {
+            if directory
+                .remove(&backup)
+                .map_err(|err| return failed("remove", &backup, err))?
+            {
+                cleared.push(backup);
+            }
+        }
+    }
+    return Ok(cleared);
+}
