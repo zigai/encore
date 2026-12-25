@@ -6,6 +6,8 @@ pub mod cli;
 pub mod doctor;
 pub mod editor;
 pub mod files;
+#[cfg(feature = "log-writer")]
+pub mod log_writer;
 pub mod pager;
 pub mod process;
 #[cfg(feature = "progress")]
