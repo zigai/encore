@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use encore::doctor::DoctorArgs;
 use encore::pager::{self, PagerOptions};
 use encore::run::{App, BrokenPipePolicy, Context, Failure};
 use encore::term::{self, CursorGuard};
@@ -19,6 +20,7 @@ use encore::version::VersionInfo;
 use signal_hook::flag;
 
 use crate::completion;
+use crate::doctor;
 use crate::signals::{self, ChildrenArgs};
 
 #[derive(Debug, Parser)]
@@ -71,6 +73,7 @@ enum Task {
     Background,
     #[command(about = "Leave child process groups running")]
     Children(ChildrenArgs),
+    Doctor(DoctorArgs<true, true>),
 }
 
 #[derive(Debug, clap::Args)]
@@ -132,13 +135,17 @@ fn into_failure(error: AppError) -> Failure {
     };
 }
 
+fn version() -> VersionInfo {
+    return VersionInfo::new("1.2.3");
+}
+
 // `TESTBED_RUNTIME` builds the same CLI as a `Command` with one more subcommand.
 pub(super) fn run() -> ExitCode {
     if let Some(code) = completion::run() {
         return code;
     }
 
-    let version = VersionInfo::new("1.2.3");
+    let version = version();
 
     // Guards restore the terminal without the runner too.
     if env::var_os("TESTBED_BARE").is_some() {
@@ -157,7 +164,12 @@ pub(super) fn run() -> ExitCode {
             });
     }
 
-    let command = Cli::command().subcommand(clap::Command::new("plugin").about("Added at runtime"));
+    let Ok(diagnostics) = doctor::diagnostics(version.clone()) else {
+        return ExitCode::FAILURE;
+    };
+    let command = Cli::command()
+        .subcommand(clap::Command::new("plugin").about("Added at runtime"))
+        .mut_subcommand("doctor", |_| return diagnostics.command());
 
     return App::command(command)
         .version(version)
@@ -172,10 +184,22 @@ fn execute_matches(matches: &ArgMatches, ctx: &Context) -> Result<(), AppError> 
         writeln!(io::stdout(), "plugin ran")?;
         return Ok(());
     }
+    if let Some(("doctor", flags)) = matches.subcommand() {
+        return doctor::diagnostics(version())?
+            .run_matches(flags)
+            .map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
     return execute(&Cli::from_arg_matches(matches)?, ctx);
 }
 
 fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
+    if let Task::Doctor(args) = &cli.command {
+        return doctor::diagnostics(version())?
+            .run(args)
+            .map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
+    doctor::load_config().map_err(AppError::Other)?;
+
     match &cli.command {
         Task::Guard { then } => guard(*then)?,
         Task::Wait {
@@ -215,6 +239,7 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         Task::Foreign { graceful } => foreign(ctx, *graceful)?,
         Task::Background => background()?,
         Task::Children(args) => signals::run(ctx, args)?,
+        Task::Doctor(_) => {}
     }
     return Ok(());
 }
