@@ -4,11 +4,18 @@
 
 pub mod cli;
 pub mod doctor;
+pub mod editor;
+pub mod files;
 pub mod pager;
+pub mod process;
+#[cfg(feature = "progress")]
+pub mod progress;
 pub mod table;
 pub mod term;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg(unix)]
+pub mod tty;
 pub mod version;
 mod width;
 pub mod xdg;

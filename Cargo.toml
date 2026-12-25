@@ -23,19 +23,18 @@ include = [
 [features]
 default = []
 testing = []
+progress = []
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env", "wrap_help", "string"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 thiserror = "2"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"
 
 [workspace]
 members = ["encore-build"]
