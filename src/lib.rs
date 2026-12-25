@@ -2,11 +2,14 @@
 //! codes and signals, help and error boundaries, version output, terminal mechanics,
 //! job-control paging, thin-rule console tables, XDG paths, and `doctor` diagnostics.
 //! The `completion` feature adds shell completion scripts.
+//! The `config` feature adds layered TOML, environment and flag configuration.
 //! The `testing` feature adds contract tests for a CLI.
 
 pub mod cli;
 #[cfg(feature = "completion")]
 pub mod completion;
+#[cfg(feature = "config")]
+pub mod config;
 pub mod doctor;
 pub mod editor;
 pub mod files;

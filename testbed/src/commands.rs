@@ -21,7 +21,7 @@ use encore::version::VersionInfo;
 use signal_hook::flag;
 
 use crate::signals::{self, ChildrenArgs};
-use crate::{completion, doctor, logs};
+use crate::{completion, config, doctor, logs};
 
 #[derive(Debug, Parser)]
 #[command(name = "testbed", about = "Exercises the encore runner")]
@@ -77,6 +77,8 @@ enum Task {
     Logs(LogsArgs<logs::Testbed>),
     #[command(about = "Write as many log records as each input line says")]
     LogWrite,
+    #[command(about = "Show settings from every layer")]
+    Layered(config::Args),
 }
 
 #[derive(Debug, clap::Args)]
@@ -172,6 +174,7 @@ pub(super) fn run() -> ExitCode {
     };
     let command = Cli::command()
         .subcommand(clap::Command::new("plugin").about("Added at runtime"))
+        .mut_subcommand("layered", |_| return config::command())
         .mut_subcommand("doctor", |_| return diagnostics.command());
 
     return App::command(command)
@@ -192,6 +195,10 @@ fn execute_matches(matches: &ArgMatches, ctx: &Context) -> Result<(), AppError> 
             .run_matches(flags)
             .map_err(|failure| return AppError::Failure(Box::new(failure)));
     }
+    if let Some(("layered", flags)) = matches.subcommand() {
+        return config::run_matches(flags)
+            .map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
     return execute(&Cli::from_arg_matches(matches)?, ctx);
 }
 
@@ -200,6 +207,9 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         return doctor::diagnostics(version())?
             .run(args)
             .map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
+    if let Task::Layered(args) = &cli.command {
+        return config::run(args).map_err(|failure| return AppError::Failure(Box::new(failure)));
     }
     doctor::load_config().map_err(AppError::Other)?;
 
@@ -242,7 +252,7 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         Task::Foreign { graceful } => foreign(ctx, *graceful)?,
         Task::Background => background()?,
         Task::Children(args) => signals::run(ctx, args)?,
-        Task::Doctor(_) => {}
+        Task::Doctor(_) | Task::Layered(_) => {}
         Task::Logs(args) => logs::show(args, ctx)
             .map_err(Box::new)
             .map_err(AppError::Failure)?,

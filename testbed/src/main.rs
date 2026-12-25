@@ -5,6 +5,8 @@ mod commands;
 #[cfg(unix)]
 mod completion;
 #[cfg(unix)]
+mod config;
+#[cfg(unix)]
 mod doctor;
 #[cfg(unix)]
 mod help;

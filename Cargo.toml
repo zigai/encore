@@ -27,16 +27,20 @@ logs = ["dep:jiff", "dep:regex"]
 progress = []
 log-writer = ["dep:jiff"]
 completion = ["dep:clap_complete"]
+config = ["dep:figment", "dep:serde_ignored", "dep:toml_edit"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env", "wrap_help", "string"] }
 clap_complete = { version = "4.5.58", optional = true }
+figment = { version = "0.10.19", optional = true }
 jiff = { version = "1", optional = true }
 regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
+serde_ignored = { version = "0.1", optional = true }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+toml_edit = { version = "0.25", optional = true }
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
