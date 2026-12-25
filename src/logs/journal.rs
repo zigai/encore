@@ -1,6 +1,10 @@
 //! Reading a journald unit through `journalctl --output=json`.
 
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::{CommandExt, parent_id};
+#[cfg(target_os = "linux")]
+use std::process;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -57,6 +61,7 @@ impl Stream {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        end_with_parent(&mut command);
         let mut child = command.spawn().map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 return Error::Journal(format!(
@@ -77,21 +82,25 @@ impl Stream {
                         return buffer.get(..count).unwrap_or_default().to_vec();
                     });
                     let done = read.as_ref().map_or(true, Vec::is_empty);
+
                     if chunk_sender.send(read).is_err() || done {
                         break;
                     }
                 }
             });
         }
+
         let (error_sender, errors) = mpsc::channel();
         if let Some(mut stderr) = child.stderr.take() {
             thread::spawn(move || {
                 let mut text = Vec::new();
                 let head = (&mut stderr).take(STDERR_LIMIT).read_to_end(&mut text);
+
                 if head.is_ok() {
                     // Drained so that a chatty process is not blocked.
                     drop(io::copy(&mut stderr, &mut io::sink()));
                 }
+
                 drop(error_sender.send(String::from_utf8_lossy(&text).trim().to_owned()));
             });
         }
@@ -113,6 +122,7 @@ impl Stream {
             if !rest.is_empty() {
                 let line = self.splitter.push(&mut rest);
                 self.position = self.chunk.len() - rest.len();
+
                 if let Some(line) = line {
                     return Ok(Some(line));
                 }
@@ -132,7 +142,10 @@ impl Stream {
                     if let Some(line) = self.splitter.finish() {
                         return Ok(Some(line));
                     }
-                    self.check_exit()?;
+                    // `Ctrl-C` reaches `journalctl` too, and its exit is then no error.
+                    if !output.stopped() {
+                        self.check_exit()?;
+                    }
                     return Ok(None);
                 }
             }
@@ -167,11 +180,37 @@ impl Stream {
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_default();
         let said = escape_controls(&said);
+
         return Err(Error::Journal(format!(
             "{PROGRAM} failed ({status}): {said}"
         )));
     }
 }
+
+// A signal can end this program without running destructors, and an idle
+// `journalctl --follow` would stay behind, so the kernel is told to kill it.
+#[cfg(target_os = "linux")]
+fn end_with_parent(command: &mut Command) {
+    let parent = process::id();
+    let ask = move || {
+        // SAFETY: `prctl` with this option takes a signal number and no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The parent may have ended before the request was made.
+        if parent_id() != parent {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        return Ok(());
+    };
+    // SAFETY: between `fork` and `exec` the closure only calls `prctl` and `getppid`,
+    // which are async-signal-safe, and allocates nothing.
+    unsafe { command.pre_exec(ask) };
+}
+
+// journald exists only on Linux.
+#[cfg(not(target_os = "linux"))]
+fn end_with_parent(_command: &mut Command) {}
 
 pub(super) fn show(
     journal: &Journal,
@@ -193,17 +232,23 @@ pub(super) fn show(
             // Newest first, so that reading can end at the limit.
             let mut stream = Stream::start(journal, &["--reverse"])?;
             let mut newest = Vec::new();
+
             while newest.len() < limit {
                 let Some(entry) = stream.next_entry(output)? else {
                     break;
                 };
                 seen = true;
                 cursor = cursor.or(entry.cursor);
+
                 if output.filter.matches(&entry.record) {
                     newest.push(entry.record);
                 }
             }
             drop(stream);
+
+            if output.stopped() {
+                return Ok(());
+            }
 
             newest.reverse();
             if !selection.watch && !output.renderer.relative {
@@ -218,6 +263,7 @@ pub(super) fn show(
             while let Some(entry) = stream.next_entry(output)? {
                 seen = true;
                 cursor = entry.cursor.or(cursor);
+
                 if output.filter.matches(&entry.record) {
                     output.print(&entry.record)?;
                 }
@@ -236,6 +282,7 @@ pub(super) fn show(
         None if !seen => "--lines=all".to_owned(),
         None => "--lines=0".to_owned(),
     };
+
     return follow(journal, &resume, output);
 }
 

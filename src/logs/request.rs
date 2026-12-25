@@ -150,6 +150,10 @@ impl Request {
         };
     }
 
+    pub(super) fn follows(&self) -> bool {
+        return matches!(&self.action, Action::View(view) if view.watch);
+    }
+
     /// Carries out the request.
     ///
     /// A closed output pipe and a request to stop end the run successfully.
@@ -493,6 +497,7 @@ fn run_clear(
                 files.len()
             ),
         };
+
         let agreed = confirm_with_io(&prompt, false, true, &mut console.input, &mut console.err)?;
         if !agreed {
             return Ok(());

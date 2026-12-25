@@ -9,6 +9,8 @@ mod doctor;
 #[cfg(unix)]
 mod help;
 #[cfg(unix)]
+mod logs;
+#[cfg(unix)]
 mod signals;
 
 #[cfg(unix)]

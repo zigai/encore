@@ -13,15 +13,15 @@ use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use encore::doctor::DoctorArgs;
+use encore::logs::Args as LogsArgs;
 use encore::pager::{self, PagerOptions};
 use encore::run::{App, BrokenPipePolicy, Context, Failure};
 use encore::term::{self, CursorGuard};
 use encore::version::VersionInfo;
 use signal_hook::flag;
 
-use crate::completion;
-use crate::doctor;
 use crate::signals::{self, ChildrenArgs};
+use crate::{completion, doctor, logs};
 
 #[derive(Debug, Parser)]
 #[command(name = "testbed", about = "Exercises the encore runner")]
@@ -74,6 +74,9 @@ enum Task {
     #[command(about = "Leave child process groups running")]
     Children(ChildrenArgs),
     Doctor(DoctorArgs<true, true>),
+    Logs(LogsArgs<logs::Testbed>),
+    #[command(about = "Write as many log records as each input line says")]
+    LogWrite,
 }
 
 #[derive(Debug, clap::Args)]
@@ -240,6 +243,10 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         Task::Background => background()?,
         Task::Children(args) => signals::run(ctx, args)?,
         Task::Doctor(_) => {}
+        Task::Logs(args) => logs::show(args, ctx)
+            .map_err(Box::new)
+            .map_err(AppError::Failure)?,
+        Task::LogWrite => logs::write().map_err(AppError::Other)?,
     }
     return Ok(());
 }

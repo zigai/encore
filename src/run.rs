@@ -24,6 +24,8 @@ use crate::cli::{
 };
 #[cfg(feature = "completion")]
 use crate::completion::Completion;
+#[cfg(feature = "logs")]
+use crate::logs;
 pub use crate::signal::{BrokenPipePolicy, Shutdown, Signal};
 use crate::term::{self, ConfirmError, QuietPanics, SavedMode};
 use crate::version::VersionInfo;
@@ -86,18 +88,27 @@ impl Failure {
 
     /// Creates a failure from an error, whose message and causes become the message.
     ///
-    /// A [`ConfirmError::NonInteractive`] among the causes makes it a usage failure.
+    /// A [`ConfirmError::NonInteractive`] or a usage error of `logs` among the causes
+    /// makes it a usage failure.
     #[must_use]
     pub fn from_error<E: Into<BoxError>>(error: E) -> Self {
         let error = error.into();
         let mut message = String::new();
-        let mut non_interactive = false;
+        let mut usage = false;
 
         for cause in causes(error.as_ref()) {
-            non_interactive |= matches!(
+            usage |= matches!(
                 cause.downcast_ref::<ConfirmError>(),
                 Some(ConfirmError::NonInteractive)
             );
+            #[cfg(feature = "logs")]
+            {
+                usage |= matches!(
+                    cause.downcast_ref::<logs::Error>(),
+                    Some(logs::Error::Usage(_))
+                );
+            }
+
             let text = cause.to_string();
 
             if message.is_empty() {
@@ -108,7 +119,7 @@ impl Failure {
             }
         }
 
-        let failure = if non_interactive {
+        let failure = if usage {
             Self::usage(message)
         } else {
             Self::new(message)

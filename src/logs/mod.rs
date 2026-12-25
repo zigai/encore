@@ -3,7 +3,8 @@
 //!
 //! A [`Source`] says where the records are and a [`Layout`] what the command offers.
 //! Derive CLIs embed [`Args`], runtime-built ones add [`Layout::command`]. Both give a
-//! validated [`Request`], which [`Request::run`] executes against a [`Console`].
+//! validated [`Request`]. A handler of [`crate::run::App`] calls [`Request::run_in`],
+//! other programs [`Request::run`] with a [`Console`].
 
 mod clear;
 mod command;
@@ -19,6 +20,7 @@ mod output;
 mod record;
 mod render;
 mod request;
+mod runner;
 mod source;
 mod time;
 

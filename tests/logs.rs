@@ -17,11 +17,13 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Command, Parser, Subcommand};
 use encore::cli::{ParseOutcome, parse_from};
 use encore::logs::{self, Console, Error, Layout, LogFile, Source, Spec};
+use encore::run::App;
 use pty::{Reaped, scenario, scenario_command};
 use tempfile::TempDir;
 
@@ -124,6 +126,7 @@ fn filters_apply_before_the_last_records_are_taken() {
     let directory = tempfile::tempdir().expect("tempdir");
     let mut content = at(1, "error", "first") + &at(2, "error", "second");
     content += &at(3, "error", "third");
+
     for second in 4..30 {
         content += &at(second, "info", "noise");
     }
@@ -241,6 +244,7 @@ fn a_half_written_line_is_not_shown() {
     assert_eq!(shown.err, "");
 
     fs::write(&path, "complete line\nhalf a li").expect("write");
+
     let plain = source.plain_text();
     assert_eq!(run(&plain, &[]).lines(), ["complete line"]);
 
@@ -266,6 +270,7 @@ fn bad_lines_are_reported_and_skipped_without_stopping() {
     content.extend(b"{\"msg\":\"a\"} trailing\n");
     content.extend(b"[1]\n");
     content.extend(at(1, "info", "after").into_bytes());
+
     let path = directory.path().join("app.log");
     fs::write(&path, content).expect("write");
 
@@ -299,6 +304,7 @@ fn viewing_and_path_create_nothing_and_succeed_without_a_log() {
         assert!(shown.lines().is_empty(), "{args:?}");
         assert_eq!(shown.err, "", "{args:?}");
     }
+
     let text = run(&source, &["path"]);
     assert_eq!(text.lines(), [path.display().to_string()]);
     let json = run(&source, &["path", "--json"]);
@@ -344,6 +350,7 @@ fn records_cannot_forge_lines_or_send_escapes() {
                 .any(|ch| return ch.is_control() || ch == '\u{202e}'),
             "{lines:?}"
         );
+
         return lines[0].to_owned();
     };
 
@@ -351,6 +358,7 @@ fn records_cannot_forge_lines_or_send_escapes() {
     assert!(line.contains("m\\n\\x1b[2J"), "{line:?}");
 
     fs::write(&path, "text\x1b]0;title\x07\u{202e}\n").expect("write");
+
     checked(&source.plain_text());
 }
 
@@ -398,6 +406,7 @@ fn json_output_is_the_stored_record_without_color_or_text() {
     assert_eq!(pretty.out, expected);
 
     fs::write(&path, "plain words\n").expect("write");
+
     let normalized = run_on(&layout(), &source.plain_text(), &["--json"], &terminal);
     assert_eq!(
         normalized.out,
@@ -479,6 +488,7 @@ fn strip_color(text: &str) -> String {
     for part in parts {
         plain += part.split_once('m').map_or(part, |(_, rest)| return rest);
     }
+
     return plain;
 }
 
@@ -550,6 +560,7 @@ fn invalid_flags_fail_with_the_standard_message_before_any_file_is_opened() {
         assert_eq!(shown.failure(), (2, (*message).to_owned()), "{args:?}");
         assert_eq!((shown.out.as_str(), shown.err.as_str()), ("", ""));
     }
+
     for args in [&["-n", "100000"][..], &["-n", "0"], &["-l", "Warning"]] {
         let shown = run(&Source::files([]), args);
         assert!(shown.result.is_ok(), "{args:?}: {:?}", shown.result);
@@ -740,9 +751,11 @@ fn in_child(args: &str, variables: &[(&str, &Path)]) -> (String, String) {
     let mut command = scenario_command("logs_scenario", "view");
     command.env("LOGS_ARGS", args).env_remove("NO_COLOR");
     command.env_remove("CLICOLOR_FORCE").env("TERM", "xterm");
+
     for (name, value) in variables {
         command.env(name, value);
     }
+
     let directory = tempfile::tempdir().expect("tempdir");
     let output = directory.path().join("stdout");
     command.stdout(fs::File::create(&output).expect("create"));
@@ -755,6 +768,7 @@ fn in_child(args: &str, variables: &[(&str, &Path)]) -> (String, String) {
         let (part, _) = rest.split_once(&format!("</{name}>")).expect("end");
         return part.to_owned();
     };
+
     return (part("out"), part("err"));
 }
 
@@ -771,6 +785,7 @@ fn color_follows_the_environment_before_the_terminal() {
         );
         let (out, _) = in_child(args, &variables);
         assert!(out.contains("boom"), "{out:?}");
+
         return out.contains('\x1b');
     };
     let terminal = ("LOGS_TERMINAL", "1");
@@ -784,4 +799,42 @@ fn color_follows_the_environment_before_the_terminal() {
     assert!(colored("-a", &[terminal, ("NO_COLOR", "")]));
     assert!(!colored("-a", &[terminal, forced, ("TERM", "dumb")]));
     assert!(!colored("-a --json", &[terminal, forced]));
+}
+
+#[test]
+fn runner_scenario() {
+    let Some(args) = scenario().filter(|_| return env::var_os("LOGS_RUNNER").is_some()) else {
+        return;
+    };
+    let layout = layout();
+    let command = Command::new("demo").subcommand(layout.command());
+    let code = App::command(command).run_from(args.split(' '), |matches, context| {
+        let source = Source::file(LogFile::new("demo.log"));
+        let Some((_, matches)) = matches.subcommand() else {
+            return Ok(());
+        };
+        return layout.request(matches)?.run_in(&source, context);
+    });
+    println!("\n<code>{code}</code>");
+}
+
+#[test]
+fn the_runner_reports_errors_as_json_for_the_json_flag_of_logs() {
+    for args in [
+        "demo logs --json --all --lines 5",
+        "demo logs clear --json",
+        "demo logs --all --lines 5 --json",
+    ] {
+        let mut command = scenario_command("runner_scenario", args);
+        command.env("LOGS_RUNNER", "1").stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = Reaped(command.spawn().expect("spawn"));
+        let out = io::read_to_string(child.0.stdout.take().expect("stdout")).expect("read");
+        let err = io::read_to_string(child.0.stderr.take().expect("stderr")).expect("read");
+        assert!(child.wait().success());
+
+        assert!(out.contains("<code>2</code>"), "{args}: {out}");
+        let value: serde_json::Value = serde_json::from_str(&err).expect("JSON");
+        assert_eq!(value["error"]["code"], "invalid_argument", "{args}: {err}");
+    }
 }
