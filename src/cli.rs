@@ -89,8 +89,9 @@ impl PrepareOptions {
 /// Recursively disables Clap's default `-h` help binding so `-h` stays free everywhere,
 /// attaches a global `--help` flag, configures parent groups with subcommands to show
 /// group help on bare invocation, and sets leaf commands to emit concise usage errors
-/// instead of full help when arguments are missing. Help names the environment
-/// variable behind an argument but never shows its value.
+/// instead of full help when arguments are missing. A group marked with
+/// [`Command::subcommand_negates_reqs`] also runs bare and keeps doing so. Help names
+/// the environment variable behind an argument but never shows its value.
 #[must_use]
 pub fn prepare(cmd: Command) -> Command {
     return prepare_with(cmd, PrepareOptions::default());
@@ -113,7 +114,9 @@ fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
     let mut cmd = cmd.disable_help_flag(true);
 
     if has_subcommands {
-        if is_root && opts.default_action_root {
+        let runs_bare = cmd.is_subcommand_negates_reqs_set();
+
+        if runs_bare || is_root && opts.default_action_root {
             cmd = cmd.subcommand_required(false).arg_required_else_help(false);
         } else {
             cmd = cmd.subcommand_required(true).arg_required_else_help(true);

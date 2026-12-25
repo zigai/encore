@@ -301,7 +301,8 @@ impl<F: Fn() -> Command> Contract<F> {
     }
 
     fn is_bare_group(&self, node: &Node<'_>) -> bool {
-        let runs_bare = node.path.is_empty() && self.options.default_action_root;
+        let runs_bare = node.path.is_empty() && self.options.default_action_root
+            || node.declared.is_subcommand_negates_reqs_set();
         return node.declared.has_subcommands() && !runs_bare;
     }
 
