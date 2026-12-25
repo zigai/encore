@@ -22,6 +22,7 @@ include = [
 
 [features]
 default = []
+testing = []
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env", "wrap_help", "string"] }

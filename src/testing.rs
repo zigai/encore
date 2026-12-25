@@ -1,0 +1,1217 @@
+//! Contract tests that check a Clap [`Command`] against encore's CLI rules.
+//!
+//! ```
+//! use clap::Command;
+//! use encore::testing::Contract;
+//!
+//! Contract::new(|| Command::new("demo").about("Demo tool"))
+//!     .skip_version()
+//!     .assert();
+//! ```
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
+use std::fmt;
+use std::iter;
+use std::path::{Path, PathBuf};
+
+use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
+
+use crate::cli::{
+    CODE_INVALID_ARGUMENT, CODE_MISSING_SUBCOMMAND, CommandTreeError, EXIT_OK, EXIT_USAGE,
+    ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_from_with, prepare_with,
+    validate_command_tree,
+};
+
+const UNKNOWN_FLAG: &str = "--encore-nonexistent-flag";
+const HEADING_THRESHOLD: usize = 20;
+
+/// The rule a [`Violation`] breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rule {
+    /// `-h` must not print help.
+    ShortHelp,
+    /// `--help` must print help on stdout and exit `0`.
+    HelpOutput,
+    /// The root command needs `-V` and `--version`, printed on stdout with exit `0`.
+    Version,
+    /// A short flag letter means one thing across the CLI.
+    ShortFlagDrift,
+    /// A long flag has the same short flag on every command.
+    ShortFlagConsistency,
+    /// A short flag is an ASCII letter.
+    ShortFlagLetter,
+    /// `--no-*`, `--json`, `--format`, `--yaml` and `--csv` have no short flag.
+    LongOnlyFlag,
+    /// `doctor` is a top-level command.
+    DoctorPlacement,
+    /// A command does not take both `--json` and `--format json`.
+    JsonAndFormat,
+    /// Flags that describe one run have no `--no-*` form.
+    BooleanNegation,
+    /// Plain output is the default, so there is no `--plain`.
+    PlainFlag,
+    /// Secrets are not accepted on the command line.
+    SecretFlag,
+    /// A command does not redefine an inherited global flag.
+    ShadowedGlobalFlag,
+    /// Command names contain no `:`.
+    ColonInName,
+    /// Commands keep a deliberate order, with `doctor` second to last and `help` last.
+    CommandOrder,
+    /// A custom command heading is one word, on a listing of 20 or more commands.
+    CommandHeading,
+    /// Commands and flags have a description starting with a capital letter.
+    Description,
+    /// Help shows no default that carries no information.
+    RedundantDefault,
+    /// A switch does not list `true` and `false` as its values.
+    BooleanValues,
+    /// Help states a default once.
+    DuplicateDefault,
+    /// A value placeholder does not repeat the flag name.
+    StutteringPlaceholder,
+    /// Defaults and help contain no path of the machine that built the command.
+    HostPath,
+    /// A command group invoked bare prints its help on stdout and exits `2`.
+    BareGroup,
+    /// An unknown flag is an error on stderr with exit `2`.
+    UsageError,
+    /// In JSON mode a usage error is a JSON envelope with the right code.
+    JsonError,
+}
+
+/// One broken [`Rule`] on one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    command: String,
+    rule: Rule,
+    message: String,
+}
+
+impl Violation {
+    /// Space-separated path of the command at fault.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        return &self.command;
+    }
+
+    /// The broken rule.
+    #[must_use]
+    pub const fn rule(&self) -> Rule {
+        return self.rule;
+    }
+
+    /// What is wrong and what to change.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        return &self.message;
+    }
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return write!(f, "'{}' [{:?}]: {}", self.command, self.rule, self.message);
+    }
+}
+
+type JsonErrorCheck = Box<dyn Fn(&str, &str) -> Result<(), String>>;
+
+/// Checks the command built by a factory against encore's CLI rules.
+///
+/// The check reads the command tree as [`prepare_with`] leaves it and parses probe
+/// command lines with [`encore::cli`](crate::cli). It runs no application handler,
+/// but parsing does run the command's value parsers.
+pub struct Contract<F> {
+    factory: F,
+    options: PrepareOptions,
+    skip_version: bool,
+    allow_command_groups: bool,
+    skip_completion: bool,
+    json_error_check: Option<JsonErrorCheck>,
+}
+
+impl<F: Fn() -> Command> Contract<F> {
+    /// Creates a check of the command returned by `factory`.
+    #[must_use]
+    pub fn new(factory: F) -> Self {
+        return Self {
+            factory,
+            options: PrepareOptions::new(),
+            skip_version: false,
+            allow_command_groups: false,
+            skip_completion: false,
+            json_error_check: None,
+        };
+    }
+
+    /// Sets the options the application prepares its command with.
+    #[must_use]
+    pub fn prepare_options(mut self, options: PrepareOptions) -> Self {
+        self.options = options;
+        return self;
+    }
+
+    /// Drops the requirement for `-V` and `--version`.
+    #[must_use]
+    pub fn skip_version(mut self) -> Self {
+        self.skip_version = true;
+        return self;
+    }
+
+    /// Allows a custom command heading on a listing of fewer than 20 commands.
+    #[must_use]
+    pub fn allow_command_groups(mut self) -> Self {
+        self.allow_command_groups = true;
+        return self;
+    }
+
+    /// Skips completion checks. There are none until encore provides completion.
+    #[must_use]
+    pub fn skip_completion(mut self) -> Self {
+        self.skip_completion = true;
+        return self;
+    }
+
+    /// Replaces the check of the JSON error envelope, for CLIs with their own schema.
+    ///
+    /// `check` receives the text written to stderr and the expected error code.
+    #[must_use]
+    pub fn json_error_check(
+        mut self,
+        check: impl Fn(&str, &str) -> Result<(), String> + 'static,
+    ) -> Self {
+        self.json_error_check = Some(Box::new(check));
+        return self;
+    }
+
+    /// Checks every rule on every visible command.
+    ///
+    /// # Errors
+    ///
+    /// Returns all violations found.
+    ///
+    /// # Panics
+    ///
+    /// Panics with Clap's own message if Clap rejects the command tree.
+    pub fn check(&self) -> Result<(), Vec<Violation>> {
+        let prepared = prepare_with((self.factory)(), self.options.clone());
+        prepared.clone().debug_assert();
+        let mut built = prepared.clone();
+        built.build();
+
+        let mut nodes = Vec::new();
+        let root = Node {
+            path: Vec::new(),
+            label: prepared.get_name().to_owned(),
+            declared: &prepared,
+            built: &built,
+            inherited: Vec::new(),
+        };
+        collect_nodes(root, &mut nodes);
+
+        let mut report = Report::default();
+        check_command_tree(&prepared, &mut report);
+        check_short_flag_consistency(&nodes, &mut report);
+        let has_top_level_doctor = prepared.find_subcommand("doctor").is_some();
+        let host = HostPaths::detect();
+
+        for node in &nodes {
+            check_names(node, has_top_level_doctor, &mut report);
+            check_flags(node, &mut report);
+            check_descriptions(node, &mut report);
+            check_values(node, &host, &mut report);
+            self.check_listing(node, &mut report);
+            self.check_help(node, &mut report);
+            if !self.skip_version {
+                self.check_version(node, &mut report);
+            }
+            self.check_bare_group(node, &mut report);
+            self.check_usage_error(node, &mut report);
+            self.check_json_errors(node, &mut report);
+        }
+
+        if report.violations.is_empty() {
+            return Ok(());
+        }
+        return Err(report.violations);
+    }
+
+    /// Runs [`Contract::check`] for use in a test.
+    ///
+    /// # Panics
+    ///
+    /// Panics with every violation listed, or if Clap rejects the command tree.
+    pub fn assert(&self) {
+        let violations = self.check().err().unwrap_or_default();
+        let details: String = violations
+            .iter()
+            .map(|violation| return format!("  - {violation}\n"))
+            .collect();
+        assert!(violations.is_empty(), "CLI contract violations:\n{details}");
+    }
+
+    fn probe(&self, node: &Node<'_>, extra: &[&str]) -> Probe {
+        let command = (self.factory)();
+        let mut args: Vec<OsString> = Vec::new();
+        if !command.is_no_binary_name_set() {
+            args.push(OsString::from(command.get_name()));
+        }
+        args.extend(node.path.iter().map(OsString::from));
+        args.extend(extra.iter().map(OsString::from));
+
+        PROBE_COMMAND.set(Some(command));
+        return match parse_from_with::<Matches, _, _>(args, self.options.clone()) {
+            ParseOutcome::Parsed(_) => Probe::Parsed,
+            ParseOutcome::Exit(output) => Probe::Exit(output),
+        };
+    }
+
+    fn is_bare_group(&self, node: &Node<'_>) -> bool {
+        let runs_bare = node.path.is_empty() && self.options.default_action_root;
+        return node.declared.has_subcommands() && !runs_bare;
+    }
+
+    fn check_listing(&self, node: &Node<'_>, report: &mut Report) {
+        if !node.declared.has_subcommands() {
+            return;
+        }
+
+        let listed = listed_subcommands(node.built);
+        check_command_order(node, &listed, report);
+
+        let Some(heading) = node.built.get_subcommand_help_heading() else {
+            return;
+        };
+        if heading == "Commands" {
+            return;
+        }
+        if heading.split_whitespace().count() != 1 {
+            report.add(
+                &node.label,
+                Rule::CommandHeading,
+                format!(
+                    "command heading '{heading}' is not one word; rename it in subcommand_help_heading or remove that call"
+                ),
+            );
+        } else if listed.len() < HEADING_THRESHOLD && !self.allow_command_groups {
+            report.add(
+                &node.label,
+                Rule::CommandHeading,
+                format!(
+                    "command heading '{heading}' on {} commands (fewer than {HEADING_THRESHOLD}); remove subcommand_help_heading, or call allow_command_groups() if it separates a namespace",
+                    listed.len()
+                ),
+            );
+        }
+    }
+
+    fn check_help(&self, node: &Node<'_>, report: &mut Report) {
+        let label = &node.label;
+        match self.probe(node, &["--help"]) {
+            Probe::Exit(output)
+                if output.exit_code == EXIT_OK
+                    && !output.stdout.trim().is_empty()
+                    && output.stderr.is_empty() => {}
+            outcome => report.add(
+                label,
+                Rule::HelpOutput,
+                format!(
+                    "'{label} --help' {outcome}, not help on stdout with exit 0; remove the argument that takes over '--help'"
+                ),
+            ),
+        }
+
+        let takes_short_h = node.built.get_arguments().any(|arg| {
+            return !is_help_arg(arg) && has_short(arg, 'h');
+        }) || node.built.get_subcommands().any(|sub| {
+            return sub.get_short_flag() == Some('h');
+        });
+        if takes_short_h || report.has(label, Rule::ShortHelp) {
+            return;
+        }
+        if let Probe::Exit(output) = self.probe(node, &["-h"]) {
+            if output.exit_code == EXIT_OK {
+                report.add(
+                    label,
+                    Rule::ShortHelp,
+                    format!(
+                        "'{label} -h' prints help; remove the 'h' short flag or alias from the help argument"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn check_version(&self, node: &Node<'_>, report: &mut Report) {
+        let label = &node.label;
+        let version = node.own_built_args().find(|arg| {
+            return matches!(arg.get_action(), ArgAction::Version);
+        });
+
+        let Some(version) = version else {
+            if node.path.is_empty() {
+                report.add(
+                    label,
+                    Rule::Version,
+                    "no '-V, --version'; set a version with PrepareOptions::version or Command::version (ArgAction::Version for your own flag), or call skip_version()".to_owned(),
+                );
+            }
+            return;
+        };
+
+        if version.get_short() != Some('V') || has_short(version, 'v') {
+            report.add(
+                label,
+                Rule::Version,
+                "'--version' must have the short flag '-V' and leave '-v' to '--verbose'; set short('V')".to_owned(),
+            );
+        }
+
+        let mut flags = Vec::new();
+        if version.get_short() == Some('V') {
+            flags.push("-V");
+        }
+        if version.get_long() == Some("version") {
+            flags.push("--version");
+        }
+        for flag in flags {
+            match self.probe(node, &[flag]) {
+                Probe::Exit(output)
+                    if output.exit_code == EXIT_OK
+                        && !output.stdout.trim().is_empty()
+                        && output.stderr.is_empty() => {}
+                outcome => report.add(
+                    label,
+                    Rule::Version,
+                    format!(
+                        "'{label} {flag}' {outcome}, not the version on stdout with exit 0; check the version argument"
+                    ),
+                ),
+            }
+        }
+    }
+
+    // Clap renders the short help for a bare group and the long one for `--help`,
+    // so the two are compared by the commands they list.
+    fn check_bare_group(&self, node: &Node<'_>, report: &mut Report) {
+        if !self.is_bare_group(node) {
+            return;
+        }
+
+        let label = &node.label;
+        let output = match self.probe(node, &[]) {
+            Probe::Exit(output) if output.exit_code == EXIT_USAGE => output,
+            outcome => {
+                report.add(
+                    label,
+                    Rule::BareGroup,
+                    format!(
+                        "bare '{label}' {outcome}, not group help with exit 2; remove ignore_errors or whatever lets it run without a subcommand"
+                    ),
+                );
+                return;
+            }
+        };
+
+        // An environment variable or default can select JSON mode.
+        if output.stdout.is_empty() && serde_json::from_str::<JsonError>(&output.stderr).is_ok() {
+            return;
+        }
+
+        let words: Vec<&str> = output
+            .stdout
+            .split(|c: char| return c.is_whitespace() || c == ',')
+            .collect();
+        let missing: Vec<&str> = node
+            .declared
+            .get_subcommands()
+            .filter(|sub| return !sub.is_hide_set())
+            .map(Command::get_name)
+            .filter(|name| return !words.contains(name))
+            .collect();
+
+        if !output.stderr.is_empty() || output.stdout.is_empty() || !missing.is_empty() {
+            report.add(
+                label,
+                Rule::BareGroup,
+                format!(
+                    "bare '{label}' must print the group help on stdout only, listing every command (missing: {}); fix override_help or help_template",
+                    missing.join(", ")
+                ),
+            );
+        }
+    }
+
+    fn check_usage_error(&self, node: &Node<'_>, report: &mut Report) {
+        let label = &node.label;
+        let outcome = self.probe(node, &[UNKNOWN_FLAG]);
+        match &outcome {
+            Probe::Parsed if takes_unknown_flags(node.built) => {}
+            Probe::Exit(output)
+                if output.exit_code == EXIT_USAGE
+                    && output.stdout.is_empty()
+                    && !output.stderr.is_empty()
+                    && !output.stderr.contains('\u{1b}') => {}
+            _ => report.add(
+                label,
+                Rule::UsageError,
+                format!(
+                    "'{label} {UNKNOWN_FLAG}' {outcome}, not a plain error on stderr with exit 2; remove ignore_errors or ANSI codes in override_usage"
+                ),
+            ),
+        }
+    }
+
+    fn check_json_errors(&self, node: &Node<'_>, report: &mut Report) {
+        let json = node.built.get_arguments().find(|arg| {
+            return arg.get_long() == Some("json") && !arg.get_action().takes_values();
+        });
+        let format = node.built.get_arguments().find(|arg| {
+            return is_json_format(arg);
+        });
+
+        let mut switches: Vec<&[&str]> = Vec::new();
+        if json.is_some() {
+            switches.push(&["--json"]);
+        }
+        if format.is_some() {
+            switches.push(&["--format", "json"]);
+        }
+
+        for switch in switches {
+            if self.is_bare_group(node) {
+                self.check_json_error(node, switch, CODE_MISSING_SUBCOMMAND, report);
+            }
+
+            let mut args = switch.to_vec();
+            args.push(UNKNOWN_FLAG);
+            if takes_unknown_flags(node.built) && matches!(self.probe(node, &args), Probe::Parsed) {
+                continue;
+            }
+            self.check_json_error(node, &args, CODE_INVALID_ARGUMENT, report);
+        }
+    }
+
+    fn check_json_error(&self, node: &Node<'_>, args: &[&str], code: &str, report: &mut Report) {
+        let outcome = self.probe(node, args);
+        let problem = match &outcome {
+            Probe::Exit(output) if output.exit_code == EXIT_USAGE && output.stdout.is_empty() => {
+                self.json_error_check.as_ref().map_or_else(
+                    || return envelope_problem(&output.stderr, code),
+                    |check| return check(&output.stderr, code).err(),
+                )
+            }
+            _ => Some(format!("it {outcome}, not an error with exit 2")),
+        };
+
+        if let Some(problem) = problem {
+            let label = &node.label;
+            let args = args.join(" ");
+            report.add(
+                label,
+                Rule::JsonError,
+                format!(
+                    "'{label} {args}' must write a '{code}' JSON error to stderr: {problem}; check ignore_errors and what '--json' or '--format' requires or conflicts with"
+                ),
+            );
+        }
+    }
+}
+
+thread_local! {
+    static PROBE_COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+}
+
+// `parse_from_with` takes its command from a type, so a runtime command is handed
+// over through `PROBE_COMMAND`.
+struct Matches;
+
+impl CommandFactory for Matches {
+    fn command() -> Command {
+        return PROBE_COMMAND
+            .take()
+            .unwrap_or_else(|| return Command::new(""));
+    }
+
+    fn command_for_update() -> Command {
+        return Self::command();
+    }
+}
+
+impl FromArgMatches for Matches {
+    fn from_arg_matches(_matches: &ArgMatches) -> Result<Self, clap::Error> {
+        return Ok(Self);
+    }
+
+    fn update_from_arg_matches(&mut self, _matches: &ArgMatches) -> Result<(), clap::Error> {
+        return Ok(());
+    }
+}
+
+impl Parser for Matches {}
+
+enum Probe {
+    Parsed,
+    Exit(ExitOutput),
+}
+
+impl fmt::Display for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return match self {
+            Self::Parsed => f.write_str("is accepted and would run the handler"),
+            Self::Exit(output) => write!(
+                f,
+                "exits {} with stdout {:?} and stderr {:?}",
+                output.exit_code, output.stdout, output.stderr
+            ),
+        };
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    violations: Vec<Violation>,
+}
+
+impl Report {
+    fn add(&mut self, command: &str, rule: Rule, message: String) {
+        self.violations.push(Violation {
+            command: command.to_owned(),
+            rule,
+            message,
+        });
+    }
+
+    fn has(&self, command: &str, rule: Rule) -> bool {
+        return self.violations.iter().any(|violation| {
+            return violation.command == command && violation.rule == rule;
+        });
+    }
+}
+
+struct Node<'cmd> {
+    path: Vec<String>,
+    label: String,
+    // Holds only what the command itself declares.
+    declared: &'cmd Command,
+    // Holds what Clap parses with: inherited and generated arguments and commands.
+    built: &'cmd Command,
+    inherited: Vec<&'cmd Arg>,
+}
+
+impl<'cmd> Node<'cmd> {
+    fn own_args(&self) -> impl Iterator<Item = (&'cmd Arg, &'cmd Arg)> {
+        let built = self.built;
+        return self.declared.get_arguments().filter_map(move |declared| {
+            let parsed = built.get_arguments().find(|arg| {
+                return arg.get_id() == declared.get_id();
+            })?;
+            return Some((declared, parsed));
+        });
+    }
+
+    // Unlike `own_args`, includes the arguments Clap generates for this command.
+    fn own_built_args(&self) -> impl Iterator<Item = &'cmd Arg> {
+        let declared = self.declared;
+        let inherited = self.inherited.clone();
+        return self.built.get_arguments().filter(move |arg| {
+            let is_declared = declared.get_arguments().any(|own| {
+                return own.get_id() == arg.get_id();
+            });
+            return is_declared
+                || !inherited.iter().any(|global| {
+                    return global.get_id() == arg.get_id();
+                });
+        });
+    }
+
+    fn visible_options(&self) -> impl Iterator<Item = (&'cmd str, &'cmd Arg)> {
+        return self.own_args().filter_map(|(_, arg)| {
+            if arg.is_hide_set() || is_help_arg(arg) {
+                return None;
+            }
+            return Some((arg.get_long()?, arg));
+        });
+    }
+
+    fn is_in_logs(&self) -> bool {
+        return self.label.split(' ').any(|name| return name == "logs");
+    }
+}
+
+fn collect_nodes<'cmd>(node: Node<'cmd>, nodes: &mut Vec<Node<'cmd>>) {
+    let mut inherited = node.inherited.clone();
+    inherited.extend(
+        node.declared
+            .get_arguments()
+            .filter(|arg| return arg.is_global_set()),
+    );
+    let (declared, built) = (node.declared, node.built);
+    let path = node.path.clone();
+    let label = node.label.clone();
+    nodes.push(node);
+
+    for sub in declared.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let Some(built_sub) = built.find_subcommand(sub.get_name()) else {
+            continue;
+        };
+        let mut sub_path = path.clone();
+        sub_path.push(sub.get_name().to_owned());
+        let child = Node {
+            path: sub_path,
+            label: format!("{label} {}", sub.get_name()),
+            declared: sub,
+            built: built_sub,
+            inherited: inherited.clone(),
+        };
+        collect_nodes(child, nodes);
+    }
+}
+
+// The `logs` namespace keeps the letters of `tail` and `grep`.
+fn is_logs_flag(long: &str, short: char) -> bool {
+    return matches!(
+        (long, short),
+        ("lines", 'n')
+            | ("level", 'l')
+            | ("since", 's')
+            | ("grep", 'g')
+            | ("ignore-case", 'i')
+            | ("component", 'c')
+            | ("watch", 'w')
+    );
+}
+
+// Removes the short flags that the drift rule does not count.
+fn without_exempt_shorts(cmd: Command, in_logs: bool, hidden: bool) -> Command {
+    let in_logs = in_logs || cmd.get_name() == "logs";
+    let hidden = hidden || cmd.is_hide_set();
+    return cmd
+        .mut_subcommands(|sub| return without_exempt_shorts(sub, in_logs, hidden))
+        .mut_args(|arg| {
+            let Some(short) = arg.get_short() else {
+                return arg;
+            };
+            let is_logs = in_logs
+                && arg
+                    .get_long()
+                    .is_some_and(|long| return is_logs_flag(long, short));
+            let is_hidden = (hidden || arg.is_hide_set()) && short != 'h';
+            if is_logs || is_hidden {
+                return arg.short(None);
+            }
+            return arg;
+        });
+}
+
+fn check_command_tree(prepared: &Command, report: &mut Report) {
+    let counted = without_exempt_shorts(prepared.clone(), false, false);
+    let Err(errors) = validate_command_tree(&counted) else {
+        return;
+    };
+
+    for error in errors {
+        let message = error.to_string();
+        match error {
+            CommandTreeError::ShortHelpBound { command } => report.add(
+                &command,
+                Rule::ShortHelp,
+                format!("{message}; remove short('h') from the help argument"),
+            ),
+            CommandTreeError::ShortFlagDrift { second_command, .. } => report.add(
+                &second_command,
+                Rule::ShortFlagDrift,
+                format!("{message}; give one of the two another letter or no short flag"),
+            ),
+        }
+    }
+}
+
+fn check_short_flag_consistency(nodes: &[Node<'_>], report: &mut Report) {
+    let mut uses: BTreeMap<&str, Vec<(Option<char>, &str)>> = BTreeMap::new();
+    for node in nodes {
+        for (long, arg) in node.visible_options() {
+            let short = arg.get_short();
+            let is_logs =
+                node.is_in_logs() && short.is_some_and(|short| return is_logs_flag(long, short));
+            if is_logs || matches!(arg.get_action(), ArgAction::Version) {
+                continue;
+            }
+            uses.entry(long).or_default().push((short, &node.label));
+        }
+    }
+
+    for (long, seen) in uses {
+        let Some((short, owner)) = seen.iter().find_map(|(short, label)| {
+            return short.map(|short| return (short, *label));
+        }) else {
+            continue;
+        };
+        for (other, label) in &seen {
+            if *other == Some(short) {
+                continue;
+            }
+            let found = other.map_or_else(
+                || return "no short flag".to_owned(),
+                |other| return format!("'-{other}'"),
+            );
+            report.add(
+                label,
+                Rule::ShortFlagConsistency,
+                format!(
+                    "'--{long}' has {found} here but '-{short}' on '{owner}'; add short('{short}') here or drop it there"
+                ),
+            );
+        }
+    }
+}
+
+fn check_names(node: &Node<'_>, has_top_level_doctor: bool, report: &mut Report) {
+    let label = &node.label;
+    let name = node.declared.get_name();
+
+    let colon = iter::once(name)
+        .chain(node.declared.get_visible_aliases())
+        .find(|name| return name.contains(':'));
+    if let Some(colon) = colon {
+        report.add(
+            label,
+            Rule::ColonInName,
+            format!("command name '{colon}' contains ':'; nest the commands instead"),
+        );
+    }
+
+    if name == "doctor" && node.path.len() >= 2 && !has_top_level_doctor {
+        report.add(
+            label,
+            Rule::DoctorPlacement,
+            "'doctor' is buried under another command; make it a top-level command".to_owned(),
+        );
+    }
+}
+
+fn check_flags(node: &Node<'_>, report: &mut Report) {
+    let label = &node.label;
+
+    for (declared, arg) in node.own_args() {
+        if arg.is_hide_set() || is_help_arg(arg) {
+            continue;
+        }
+
+        let shadowed = node.inherited.iter().find(|global| {
+            return global.get_id() == declared.get_id()
+                || (global.get_long().is_some() && global.get_long() == declared.get_long());
+        });
+        if shadowed.is_some() {
+            report.add(
+                label,
+                Rule::ShadowedGlobalFlag,
+                format!(
+                    "argument '{}' redefines an inherited global flag; remove it here or rename it",
+                    declared.get_id()
+                ),
+            );
+        }
+
+        if let Some(short) = arg.get_short() {
+            if !short.is_ascii_alphabetic() {
+                report.add(
+                    label,
+                    Rule::ShortFlagLetter,
+                    format!("short flag '-{short}' is not an ASCII letter; use a letter or none"),
+                );
+            }
+        }
+    }
+
+    for (long, arg) in node.visible_options() {
+        if let Some(short) = arg.get_short() {
+            if long.starts_with("no-") || matches!(long, "json" | "format" | "yaml" | "csv") {
+                report.add(
+                    label,
+                    Rule::LongOnlyFlag,
+                    format!("'--{long}' must be long-only; remove its short flag '-{short}'"),
+                );
+            }
+        }
+        if matches!(
+            long,
+            "no-json" | "no-dry-run" | "no-force" | "no-yes" | "no-all" | "no-fix"
+        ) {
+            report.add(
+                label,
+                Rule::BooleanNegation,
+                format!("'--{long}' negates a per-run flag that is already off; remove it"),
+            );
+        }
+        if long == "plain" {
+            report.add(
+                label,
+                Rule::PlainFlag,
+                "'--plain' is not needed; make plain text the default and remove it".to_owned(),
+            );
+        }
+
+        let names = iter::once(long).chain(arg.get_all_aliases().unwrap_or_default());
+        let secret = names.into_iter().find(|name| return is_secret_name(name));
+        if let Some(secret) = secret {
+            if arg.get_action().takes_values() {
+                report.add(
+                    label,
+                    Rule::SecretFlag,
+                    format!(
+                        "'--{secret}' takes a secret on the command line; read it from stdin, a file or an environment variable"
+                    ),
+                );
+            }
+        }
+    }
+
+    let json = node
+        .built
+        .get_arguments()
+        .find(|arg| return arg.get_long() == Some("json") && !arg.is_hide_set());
+    let format = node.built.get_arguments().find(|arg| {
+        return is_json_format(arg) && !arg.is_hide_set();
+    });
+    if let (Some(json), Some(format)) = (json, format) {
+        let declares_either = node.own_args().any(|(_, arg)| {
+            return arg.get_id() == json.get_id() || arg.get_id() == format.get_id();
+        });
+        if declares_either {
+            report.add(
+                label,
+                Rule::JsonAndFormat,
+                "takes both '--json' and '--format json'; keep one of them".to_owned(),
+            );
+        }
+    }
+}
+
+fn check_descriptions(node: &Node<'_>, report: &mut Report) {
+    let label = &node.label;
+    let about = node
+        .declared
+        .get_about()
+        .or_else(|| return node.declared.get_long_about())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+
+    if about.trim().is_empty() {
+        report.add(
+            label,
+            Rule::Description,
+            "command has no description; add about or a doc comment".to_owned(),
+        );
+    } else if starts_lowercase(&about) {
+        report.add(
+            label,
+            Rule::Description,
+            format!("description {about:?} must start with a capital letter"),
+        );
+    }
+
+    for (_, arg) in node.own_args() {
+        if arg.is_hide_set() || is_help_arg(arg) {
+            continue;
+        }
+        let name = display_name(arg);
+        let help = help_text(arg);
+        if help.trim().is_empty() {
+            if !arg.is_positional() {
+                report.add(
+                    label,
+                    Rule::Description,
+                    format!("'{name}' has no description; add help or a doc comment"),
+                );
+            }
+        } else if starts_lowercase(&help) {
+            report.add(
+                label,
+                Rule::Description,
+                format!("'{name}' description {help:?} must start with a capital letter"),
+            );
+        }
+    }
+}
+
+fn check_values(node: &Node<'_>, host: &HostPaths, report: &mut Report) {
+    let label = &node.label;
+
+    for (declared, arg) in node.own_args() {
+        if arg.is_hide_set() || is_help_arg(arg) {
+            continue;
+        }
+        let name = display_name(arg);
+        let takes_values = arg.get_action().takes_values();
+        let shows_default = takes_values
+            && !arg.is_hide_default_value_set()
+            && !arg.get_default_values().is_empty();
+        let default = arg
+            .get_default_values()
+            .iter()
+            .map(|value| return value.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let help = help_text(arg);
+
+        if shows_default && matches!(default.as_str(), "" | "false" | "0s") {
+            report.add(
+                label,
+                Rule::RedundantDefault,
+                format!("'{name}' shows the default {default:?}; set hide_default_value(true)"),
+            );
+        }
+        if shows_default && (help.contains("(default ") || help.contains("[default:")) {
+            report.add(
+                label,
+                Rule::DuplicateDefault,
+                format!("'{name}' states its default twice; remove it from the help text"),
+            );
+        }
+
+        let possible: Vec<String> = arg
+            .get_possible_values()
+            .iter()
+            .map(|value| return value.get_name().to_owned())
+            .collect();
+        if takes_values && !arg.is_hide_possible_values_set() && possible == ["true", "false"] {
+            report.add(
+                label,
+                Rule::BooleanValues,
+                format!(
+                    "'{name}' lists true and false; make it a switch with ArgAction::SetTrue, or set hide_possible_values(true)"
+                ),
+            );
+        }
+
+        if let Some(placeholder) = stuttering_placeholder(declared) {
+            report.add(
+                label,
+                Rule::StutteringPlaceholder,
+                format!(
+                    "'{name}' has the placeholder '{placeholder}', which repeats its name; name the kind of value instead"
+                ),
+            );
+        }
+
+        let default_leak = arg
+            .get_default_values()
+            .iter()
+            .filter(|_| return shows_default)
+            .find_map(|value| return host.containing(Path::new(value)));
+        if let Some(path) = default_leak.or_else(|| return host.mentioned(&help)) {
+            report.add(
+                label,
+                Rule::HostPath,
+                format!(
+                    "'{name}' shows the local path '{}'; resolve it at run time and describe it in the help text",
+                    path.display()
+                ),
+            );
+        }
+    }
+}
+
+// Clap's derive sets the upper-cased field name as the placeholder, so only a
+// placeholder the author wrote differently is reported.
+fn stuttering_placeholder(arg: &Arg) -> Option<String> {
+    let long = arg.get_long()?.replace('-', "_");
+    let generated = arg.get_id().as_str().replace('-', "_").to_uppercase();
+
+    return arg.get_value_names()?.iter().find_map(|value_name| {
+        let written = value_name.as_str().replace('-', "_");
+        let inner = written
+            .trim_matches(['<', '>', '[', ']'])
+            .trim_end_matches("...");
+        let is_type_name = matches!(
+            inner.to_lowercase().as_str(),
+            "string" | "int" | "float" | "duration" | "path" | "dir" | "ip" | "bytes"
+        );
+        if written == generated || is_type_name || !inner.eq_ignore_ascii_case(&long) {
+            return None;
+        }
+        return Some(value_name.to_string());
+    });
+}
+
+struct HostPaths {
+    temp_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+impl HostPaths {
+    fn detect() -> Self {
+        // A root directory would match every absolute path.
+        let usable = |path: PathBuf| return path.parent().is_some().then_some(path);
+        return Self {
+            temp_dir: usable(env::temp_dir()),
+            home_dir: env::var_os("HOME").map(PathBuf::from).and_then(usable),
+            executable: env::current_exe().ok().and_then(usable),
+        };
+    }
+
+    fn containing(&self, value: &Path) -> Option<&Path> {
+        return [&self.temp_dir, &self.home_dir, &self.executable]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+            .find(|path| return value.starts_with(path));
+    }
+
+    // Prose may well name the temporary directory, so only private paths count.
+    fn mentioned(&self, text: &str) -> Option<&Path> {
+        return text
+            .split(|c: char| return c.is_whitespace() || "\"'`()[]=,:".contains(c))
+            .find_map(|word| {
+                return [&self.home_dir, &self.executable]
+                    .into_iter()
+                    .flatten()
+                    .map(PathBuf::as_path)
+                    .find(|path| return Path::new(word).starts_with(path));
+            });
+    }
+}
+
+// The order Clap lists commands in: by display order, then by name.
+fn listed_subcommands(built: &Command) -> Vec<&Command> {
+    let mut listed: Vec<&Command> = built
+        .get_subcommands()
+        .filter(|sub| return !sub.is_hide_set())
+        .collect();
+    listed.sort_by_key(|sub| return (sub.get_display_order(), sub.get_name()));
+    return listed;
+}
+
+fn check_command_order(node: &Node<'_>, listed: &[&Command], report: &mut Report) {
+    let label = &node.label;
+    let names: Vec<&str> = listed.iter().map(|sub| return sub.get_name()).collect();
+    let help = names.iter().position(|name| return *name == "help");
+    let doctor = names.iter().position(|name| return *name == "doctor");
+
+    let declared: Vec<&Command> = node
+        .declared
+        .get_subcommands()
+        .filter(|sub| return !sub.is_hide_set())
+        .collect();
+    let unordered = declared.iter().all(|sub| {
+        return sub.get_display_order() == Command::new("").get_display_order();
+    });
+    let sorted = declared.is_sorted_by_key(|sub| return sub.get_name());
+
+    let problem = if unordered && !sorted {
+        Some("are listed alphabetically; remove next_display_order(None)")
+    } else if help.is_some_and(|index| return index + 1 != names.len()) {
+        Some("must end with 'help'; lower the display_order of the commands after it")
+    } else if doctor.is_some_and(|index| {
+        return index + 1 + usize::from(help.is_some()) != names.len();
+    }) {
+        Some("must have 'doctor' second to last; declare it after the other commands")
+    } else {
+        None
+    };
+
+    if let Some(problem) = problem {
+        report.add(
+            label,
+            Rule::CommandOrder,
+            format!("commands [{}] {problem}", names.join(", ")),
+        );
+    }
+}
+
+// Whether a positional would take an unknown flag as its value, as in a wrapper
+// that passes arguments through.
+fn takes_unknown_flags(cmd: &Command) -> bool {
+    return cmd
+        .get_positionals()
+        .any(|arg| return arg.is_allow_hyphen_values_set() && !arg.is_last_set());
+}
+
+fn envelope_problem(stderr: &str, code: &str) -> Option<String> {
+    return match serde_json::from_str::<JsonError>(stderr) {
+        Err(source) => Some(format!("{stderr:?} is not the envelope ({source})")),
+        Ok(payload) if payload.error.code != code => {
+            Some(format!("the code is '{}'", payload.error.code))
+        }
+        Ok(payload) if payload.error.message.trim().is_empty() => {
+            Some("the message is empty".to_owned())
+        }
+        Ok(_) => None,
+    };
+}
+
+fn is_help_arg(arg: &Arg) -> bool {
+    return arg.get_long() == Some("help")
+        || matches!(
+            arg.get_action(),
+            ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong
+        );
+}
+
+fn has_short(arg: &Arg, short: char) -> bool {
+    return arg.get_short() == Some(short)
+        || arg
+            .get_all_short_aliases()
+            .is_some_and(|aliases| return aliases.contains(&short));
+}
+
+fn is_json_format(arg: &Arg) -> bool {
+    if arg.get_long() != Some("format") || !arg.get_action().takes_values() {
+        return false;
+    }
+    let possible = arg.get_possible_values();
+    if possible.is_empty() {
+        return arg.get_default_values().first().is_some_and(|value| {
+            return value == "json" || value == "table";
+        });
+    }
+    return possible
+        .iter()
+        .any(|value| return value.matches("json", true));
+}
+
+fn is_secret_name(name: &str) -> bool {
+    return matches!(
+        name.to_lowercase().as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "api-key"
+            | "apikey"
+            | "auth-token"
+            | "access-token"
+            | "private-key"
+    );
+}
+
+fn display_name(arg: &Arg) -> String {
+    return arg.get_long().map_or_else(
+        || return format!("<{}>", arg.get_id()),
+        |long| return format!("--{long}"),
+    );
+}
+
+fn help_text(arg: &Arg) -> String {
+    return arg
+        .get_help()
+        .or_else(|| return arg.get_long_help())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+}
+
+fn starts_lowercase(text: &str) -> bool {
+    return text
+        .chars()
+        .find(|c| return c.is_alphanumeric())
+        .is_some_and(char::is_lowercase);
+}
