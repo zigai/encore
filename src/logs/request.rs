@@ -77,6 +77,7 @@ struct View {
     relative: bool,
     no_wrap: bool,
     hidden_fields: Vec<String>,
+    hidden_zero_fields: Vec<String>,
     paged: bool,
 }
 
@@ -327,6 +328,7 @@ fn view(layout: &Layout, flags: &ViewFlags) -> Result<View, Error> {
         relative: flags.relative,
         no_wrap: flags.no_wrap,
         hidden_fields: layout.hidden_fields.clone(),
+        hidden_zero_fields: layout.hidden_zero_fields.clone(),
         paged: layout.paged,
     });
 }
@@ -413,6 +415,7 @@ fn run_view(view: &View, source: &Source, console: &mut Console<'_>) -> Result<(
             relative: view.relative,
             time_only: false,
             hidden_fields: view.hidden_fields.clone(),
+            hidden_zero_fields: view.hidden_zero_fields.clone(),
         },
         out: &mut *console.out,
         err: &mut *console.err,

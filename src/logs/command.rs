@@ -66,6 +66,7 @@ pub struct Layout {
     inherited_verbose: bool,
     pub(super) paged: bool,
     pub(super) hidden_fields: Vec<String>,
+    pub(super) hidden_zero_fields: Vec<String>,
     taken_shorts: Vec<char>,
     pub(super) now: Option<SystemTime>,
 }
@@ -89,6 +90,7 @@ impl Layout {
             inherited_verbose: false,
             paged: false,
             hidden_fields: Vec::new(),
+            hidden_zero_fields: Vec::new(),
             taken_shorts: Vec::new(),
             now: None,
         };
@@ -165,6 +167,18 @@ impl Layout {
         S: Into<String>,
     {
         self.hidden_fields.extend(names.into_iter().map(Into::into));
+        return self;
+    }
+
+    /// Like [`Layout::hidden_fields`], but only while the value is zero or false.
+    #[must_use]
+    pub fn hidden_zero_fields<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.hidden_zero_fields
+            .extend(names.into_iter().map(Into::into));
         return self;
     }
 

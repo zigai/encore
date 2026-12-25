@@ -1,5 +1,6 @@
 use jiff::Timestamp;
 use regex::Regex;
+use serde_json::Value;
 
 use super::level::Level;
 use super::record::{Record, stringify};
@@ -86,10 +87,10 @@ fn matches_field(filter: &FieldFilter, record: &Record) -> bool {
     return equal != filter.negated;
 }
 
-// A level as `--level` compares it.
+// A level under the one name that all its stored spellings share.
 fn level_name(text: &str) -> String {
-    return text.parse::<Level>().map_or_else(
-        |_| return text.trim().to_ascii_lowercase(),
+    return Level::from_record(&Value::from(text)).map_or_else(
+        || return text.trim().to_ascii_lowercase(),
         |level| return level.name().to_owned(),
     );
 }

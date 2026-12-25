@@ -14,7 +14,7 @@ use super::fs::{file_id, is_removed, path_id};
 use super::history::{Opened, Snapshot, Stamp, locate, stamp};
 use super::lines::{Line, LineReader, MAX_RECORD, Next};
 use super::output::Output;
-use super::record::{Origin, ParsedLine, Record, json_object};
+use super::record::{Origin, ParsedLine, Record, json_object, names_component};
 use super::source::{LogFile, Parser};
 
 // Also the longest time before a request to stop is noticed.
@@ -411,8 +411,9 @@ fn parse(
                 Some(ParsedLine::Record(record)) => {
                     let mut record = Record::parsed(&text, record);
 
-                    if let Some((object, _)) = json_object(&bytes) {
-                        object.clone_into(&mut record.raw);
+                    if let Some((text, object)) = json_object(&bytes) {
+                        text.clone_into(&mut record.raw);
+                        record.lacks_component = !names_component(&object);
                         record.origin = Origin::ParsedJson;
                     }
                     Some(record)

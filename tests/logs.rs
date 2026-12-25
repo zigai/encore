@@ -187,6 +187,7 @@ fn every_filter_selects_the_records_it_names() {
     assert_eq!(selected(&["--field", "code=7"]), ["pull"]);
     assert_eq!(selected(&["--field", "level=ERROR"]), ["disk"]);
     assert_eq!(selected(&["--field", "level=warn"]), ["Slow"]);
+    assert_eq!(selected(&["--field", "level=err"]), ["disk"]);
     assert_eq!(
         selected(&["--field", "level!=Warning"]),
         ["pull", "disk", "bare"]
@@ -398,6 +399,16 @@ fn json_output_is_the_stored_record_without_color_or_text() {
     };
 
     let compact = run_on(&layout(), &source, &["--json"], &terminal);
+    assert_eq!(
+        compact.out,
+        stored
+            .map(|line| return line.replacen('{', "{\"component\":\"sync\",", 1) + "\n")
+            .concat()
+    );
+
+    // A file without a component leaves nothing to add.
+    let source = Source::files([LogFile::new(&path), LogFile::new(&other)]);
+    let compact = run_on(&layout(), &source, &["--json"], &terminal);
     assert_eq!(compact.out, format!("{}\n{}\n", stored[0], stored[1]));
 
     let pretty = run_on(&layout(), &source, &["--json", "--pretty"], &terminal);
@@ -420,6 +431,7 @@ fn json_output_is_the_stored_record_without_color_or_text() {
     assert_eq!(pretty.out, expected);
 
     fs::write(&path, "plain words\n").expect("write");
+    let source = Source::file(LogFile::new(&path).component("sync"));
 
     let normalized = run_on(&layout(), &source.plain_text(), &["--json"], &terminal);
     assert_eq!(
@@ -1227,6 +1239,43 @@ fn hidden_fields_are_left_out_of_compact_text_only() {
     assert_eq!(shown(&["--field", "trace_id=abc"]), "INFO  one user=ada\n");
     assert_eq!(shown(&["--field", "trace_id!=abc"]), "");
     assert_eq!(shown(&["--json"]), format!("{stored}\n"));
+}
+
+#[test]
+fn hidden_zero_fields_are_left_out_only_while_they_say_nothing() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let content = concat!(
+        "{\"msg\":\"one\",\"failed\":0,\"partial\":false,\"code\":\"0\",\"kept\":0}\n",
+        "{\"msg\":\"two\",\"failed\":2,\"partial\":true,\"code\":\"01\",\"kept\":false}\n",
+    );
+    let (_, source) = log_in(&directory, content);
+    let layout = layout().hidden_zero_fields(["failed", "partial", "code"]);
+    let shown = |args: &[&str]| {
+        return run_on(&layout, &source, args, &Terminal::default()).out;
+    };
+
+    assert_eq!(
+        shown(&[]),
+        "INFO  one kept=0\nINFO  two code=01 failed=2 kept=false partial=true\n"
+    );
+    assert_eq!(
+        shown(&["-v", "-g", "one"]),
+        "INFO  one code=0 failed=0 kept=0 partial=false\n"
+    );
+}
+
+#[test]
+fn a_quoted_value_escapes_its_line_breaks_once() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = log_in(
+        &directory,
+        "{\"msg\":\"crash\",\"trace\":\"line one\\nline two\",\"path\":\"C:\\\\a b\"}\n",
+    );
+
+    assert_eq!(
+        run(&source, &[]).out,
+        "INFO  crash path=\"C:\\\\a b\" trace=\"line one\\nline two\"\n"
+    );
 }
 
 #[test]

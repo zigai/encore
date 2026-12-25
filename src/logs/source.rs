@@ -21,6 +21,7 @@ impl LogFile {
     }
 
     /// Names the component that writes this file, for records that do not say.
+    /// JSON output adds it to a stored object that names none.
     #[must_use]
     pub fn component(mut self, name: impl Into<String>) -> Self {
         self.component = Some(name.into());

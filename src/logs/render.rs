@@ -68,6 +68,8 @@ pub(super) struct Renderer {
     pub(super) time_only: bool,
     // Fields that only verbose text shows.
     pub(super) hidden_fields: Vec<String>,
+    // Fields that compact text leaves out while they are zero or false.
+    pub(super) hidden_zero_fields: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -96,7 +98,10 @@ impl Renderer {
         let as_written = record.origin == Origin::Json
             || record.origin == Origin::ParsedJson && record.continuation.is_empty();
         let stored = if as_written {
-            record.raw.clone()
+            match record.component.as_deref() {
+                Some(name) if record.lacks_component => with_component(&record.raw, name)?,
+                _ => record.raw.clone(),
+            }
         } else {
             escape_json(&serde_json::to_string(&Normalized {
                 time: record.time.map(|time| return time.to_string()),
@@ -231,8 +236,10 @@ impl Renderer {
         for (key, value) in first.chain(rest) {
             let noise = PRUNED.contains(&key.as_str())
                 || value.is_null()
-                || value.as_str().is_some_and(str::is_empty);
-            if self.verbose || !noise && !self.hidden_fields.contains(key) {
+                || value.as_str().is_some_and(str::is_empty)
+                || self.hidden_fields.contains(key)
+                || is_zero(value) && self.hidden_zero_fields.contains(key);
+            if self.verbose || !noise {
                 tokens.push(self.field(key, value));
             }
         }
@@ -242,13 +249,13 @@ impl Renderer {
     fn field(&self, key: &str, value: &Value) -> String {
         let mut shown = match (duration(key, value), value) {
             (Some(duration), _) => duration,
-            (None, Value::String(text)) => quoted(&escape_controls(text)),
+            (None, Value::String(text)) => escape_controls(&quoted(text)).into_owned(),
             (None, other) => escape_controls(&other.to_string()).into_owned(),
         };
         if HIGHLIGHTED.contains(&key) {
             shown = self.styled(&shown, HIGHLIGHT);
         }
-        let name = format!("{}=", quoted_key(&escape_controls(key)));
+        let name = format!("{}=", escape_controls(&quoted_key(key)));
         return self.styled(&name, FIELD_KEY) + &shown;
     }
 
@@ -258,6 +265,14 @@ impl Renderer {
         }
         return format!("{style}{text}{RESET}");
     }
+}
+
+// Records of several files are printed together, so each names where it comes from.
+fn with_component(object: &str, name: &str) -> serde_json::Result<String> {
+    let members = object.strip_prefix('{').unwrap_or(object).trim_start();
+    let comma = if members.starts_with('}') { "" } else { "," };
+    let name = escape_json(&serde_json::to_string(name)?);
+    return Ok(format!("{{\"component\":{name}{comma}{members}"));
 }
 
 fn quoted_key(key: &str) -> String {
@@ -273,6 +288,15 @@ fn quoted(text: &str) -> String {
         return text.to_owned();
     }
     return format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+}
+
+// Text logs store numbers and booleans as words.
+fn is_zero(value: &Value) -> bool {
+    return match value {
+        Value::Bool(set) => !set,
+        Value::String(text) => matches!(text.as_str(), "0" | "false"),
+        other => other.as_f64() == Some(0.0),
+    };
 }
 
 fn duration(key: &str, value: &Value) -> Option<String> {

@@ -99,6 +99,8 @@ pub(super) struct Record {
     pub(super) origin: Origin,
     // The further lines of a parsed record.
     pub(super) continuation: Vec<String>,
+    // Whether `raw` is a JSON object that names no component.
+    pub(super) lacks_component: bool,
 }
 
 impl Record {
@@ -122,12 +124,14 @@ impl Record {
             fields: record.fields,
             origin: Origin::Parsed,
             continuation: Vec::new(),
+            lacks_component: false,
         };
     }
 
     // `None` when `line` is not one JSON object in UTF-8.
     pub(super) fn json(line: &[u8]) -> Option<Self> {
         let (text, mut fields) = json_object(line)?;
+        let lacks_component = !names_component(&fields);
         let time = take(&mut fields, &TIME_KEYS, parse_record_time);
         let level = take(&mut fields, &LEVEL_KEYS, Level::from_record);
         let component = take(&mut fields, &COMPONENT_KEYS, |value| {
@@ -147,6 +151,7 @@ impl Record {
             fields: fields.into_iter().collect(),
             origin: Origin::Json,
             continuation: Vec::new(),
+            lacks_component,
         });
     }
 }
@@ -158,6 +163,12 @@ pub(super) fn json_object(line: &[u8]) -> Option<(&str, Map<String, Value>)> {
         return None;
     }
     return Some((text, serde_json::from_str(text).ok()?));
+}
+
+pub(super) fn names_component(object: &Map<String, Value>) -> bool {
+    return COMPONENT_KEYS
+        .iter()
+        .any(|&key| return object.contains_key(key));
 }
 
 // Removes and returns the first of `keys` whose value `read` understands.
