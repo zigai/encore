@@ -144,6 +144,23 @@ impl Sandbox {
     }
 }
 
+impl<'sandbox> Sandbox {
+    /// Like [`Sandbox::package`], with a build script that calls `emit_package()`.
+    fn part(&'sandbox self, directory: &str, name: &str) -> Package<'sandbox> {
+        let package = self.package(directory, name);
+        let script = package.path.join("build.rs");
+        let text = fs::read_to_string(&script).expect("build.rs");
+        assert!(text.contains("encore_build::emit();"));
+        fs::write(
+            script,
+            text.replace("encore_build::emit();", "encore_build::emit_package();"),
+        )
+        .expect("build.rs");
+
+        return package;
+    }
+}
+
 struct Package<'sandbox> {
     sandbox: &'sandbox Sandbox,
     path: PathBuf,
@@ -382,4 +399,146 @@ fn tracks_the_commit_of_a_linked_worktree() {
     mark_changed(&main.path.join(".git/refs/heads/side"));
 
     assert_eq!(linked.build()[1], sandbox.head(&linked.path));
+}
+
+#[test]
+fn a_package_is_described_by_the_last_commit_that_touched_it() {
+    let sandbox = Sandbox::new();
+    let repository = sandbox.path("repo");
+    let package = sandbox.part("repo/app", "part-commit");
+    let outside = repository.join("outside.txt");
+    fs::write(&outside, "original\n").expect("outside");
+
+    sandbox.git(&repository, &["init", "--quiet"]);
+    sandbox.commit_all(&repository);
+    sandbox.git(&repository, &["tag", "v9.0.0"]);
+    let touched = sandbox.head(&repository);
+    let expected = [PACKAGE_VERSION, touched.as_str(), "2020-03-04", "false"];
+    assert_eq!(package.build(), expected);
+
+    // An edit elsewhere does not even rerun the script.
+    fs::write(&outside, "edited\n").expect("edit");
+    mark_changed(&outside);
+    assert_eq!(package.build(), expected);
+    assert_eq!(package.script_runs(), 1);
+
+    // Building wrote a lockfile into the package, which must stay out of the commit.
+    sandbox.git(&repository, &["add", "outside.txt"]);
+    sandbox.git(&repository, &["commit", "--quiet", "--message", "outside"]);
+    mark_changed(&repository.join(".git/refs/heads/main"));
+    assert_ne!(sandbox.head(&repository), touched);
+    assert_eq!(package.build(), expected);
+
+    fs::write(&outside, "edited again\n").expect("edit");
+
+    mark_changed(&repository.join(".git/index"));
+    assert_eq!(package.build(), expected);
+
+    let source = package.path.join("src/main.rs");
+    let text = fs::read_to_string(&source).expect("main");
+    fs::write(&source, format!("{text}// edited\n")).expect("edit");
+    mark_changed(&source);
+    assert_eq!(package.build()[3], "true");
+
+    sandbox.commit_all(&repository);
+    mark_changed(&repository.join(".git/refs/heads/main"));
+    let second = sandbox.head(&repository);
+    assert_eq!(
+        package.build(),
+        [PACKAGE_VERSION, second.as_str(), "2020-03-04", "false"]
+    );
+}
+
+#[test]
+fn a_package_without_a_commit_has_only_its_version() {
+    let sandbox = Sandbox::new();
+    let repository = sandbox.path("repo");
+    fs::create_dir_all(&repository).expect("repository");
+    fs::write(repository.join("outside.txt"), "one\n").expect("outside");
+    sandbox.git(&repository, &["init", "--quiet"]);
+    sandbox.commit_all(&repository);
+    let package = sandbox.part("repo/app", "part-unborn");
+    sandbox.git(&repository, &["add", "--all"]);
+
+    assert_eq!(package.build(), [PACKAGE_VERSION, UNSET, UNSET, UNSET]);
+
+    sandbox.commit_all(&repository);
+    mark_changed(&repository.join(".git/refs/heads/main"));
+    assert_eq!(package.build()[1], sandbox.head(&repository));
+}
+
+#[test]
+fn a_package_at_the_repository_root_covers_every_file() {
+    let sandbox = Sandbox::new();
+    let package = sandbox.part("repo", "part-root");
+    let notes = package.path.join("docs/notes.txt");
+    fs::create_dir_all(package.path.join("docs")).expect("docs");
+
+    fs::write(&notes, "original\n").expect("notes");
+
+    sandbox.git(&package.path, &["init", "--quiet"]);
+    sandbox.commit_all(&package.path);
+    let commit = sandbox.head(&package.path);
+    assert_eq!(
+        package.build(),
+        [PACKAGE_VERSION, commit.as_str(), "2020-03-04", "false"]
+    );
+
+    fs::write(&notes, "edited\n").expect("edit");
+    mark_changed(&notes);
+    assert_eq!(package.build()[3], "true");
+}
+
+#[test]
+fn a_file_renamed_out_of_a_package_changes_it() {
+    let sandbox = Sandbox::new();
+    let repository = sandbox.path("repo");
+    let package = sandbox.part("repo/app", "part-rename");
+    fs::write(package.path.join("data.txt"), "data\n").expect("data");
+
+    sandbox.git(&repository, &["init", "--quiet"]);
+    sandbox.commit_all(&repository);
+    assert_eq!(package.build()[3], "false");
+
+    sandbox.git(&repository, &["mv", "app/data.txt", "data.txt"]);
+    mark_changed(&repository.join(".git/index"));
+    assert_eq!(package.build()[3], "true");
+
+    sandbox.git(&repository, &["commit", "--quiet", "--message", "move"]);
+    mark_changed(&repository.join(".git/refs/heads/main"));
+    let moved = sandbox.head(&repository);
+    assert_eq!(
+        package.build(),
+        [PACKAGE_VERSION, moved.as_str(), "2020-03-04", "false"]
+    );
+}
+
+#[test]
+fn a_package_in_a_linked_worktree_follows_that_worktree() {
+    let sandbox = Sandbox::new();
+    let repository = sandbox.path("repo");
+    let package = sandbox.part("repo/app", "part-worktree");
+    sandbox.git(&repository, &["init", "--quiet"]);
+    sandbox.commit_all(&repository);
+    sandbox.git(
+        &repository,
+        &["worktree", "add", "--quiet", "-b", "side", "../linked"],
+    );
+    let linked = Package {
+        sandbox: &sandbox,
+        path: sandbox.path("linked/app"),
+        name: package.name.clone(),
+        runs: package.runs,
+    };
+    let first = sandbox.head(&linked.path);
+    assert_eq!(linked.build()[1], first);
+
+    fs::write(linked.path.join("added.txt"), "new\n").expect("added");
+    sandbox.commit_all(&linked.path);
+
+    mark_changed(&repository.join(".git/refs/heads/side"));
+
+    let second = sandbox.head(&linked.path);
+    assert_ne!(first, second);
+    assert_eq!(linked.build()[1], second);
 }

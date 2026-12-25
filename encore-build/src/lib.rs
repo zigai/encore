@@ -5,6 +5,8 @@
 //! ```no_run
 //! encore_build::emit();
 //! ```
+//!
+//! A package that shares its repository with others calls [`emit_package`] instead.
 
 use std::env;
 use std::ffi::OsString;
@@ -23,9 +25,40 @@ use std::str;
 /// tracked changes. Without a usable repository or commit, the commit, date, and dirty
 /// variables stay unset.
 pub fn emit() {
+    print_directives(Scope::Repository);
+}
+
+/// Does what [`emit`] does for a package that is one part of a larger repository.
+///
+/// The version is the package version, without regard to Git tags. The commit and date
+/// are those of the last commit that touched the package directory, and
+/// `ENCORE_BUILD_DIRTY` covers only the tracked files below it. Without such a commit
+/// the three stay unset.
+pub fn emit_package() {
+    print_directives(Scope::Package);
+}
+
+// Which part of the repository describes the build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Repository,
+    Package,
+}
+
+impl Scope {
+    const fn pathspec(self) -> &'static str {
+        return match self {
+            // The whole repository, relative to the package directory.
+            Self::Repository => ":/",
+            Self::Package => ".",
+        };
+    }
+}
+
+fn print_directives(scope: Scope) {
     let manifest_dir =
         env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| return PathBuf::from("."), PathBuf::from);
-    let lines = directives(&manifest_dir, |name| {
+    let lines = directives(&manifest_dir, scope, |name| {
         return env::var_os(name);
     });
 
@@ -42,13 +75,16 @@ struct Detected {
     dirty: Option<String>,
 }
 
-fn directives<F>(manifest_dir: &Path, get_env: F) -> Vec<String>
+fn directives<F>(manifest_dir: &Path, scope: Scope, get_env: F) -> Vec<String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
     let tracked = git(manifest_dir, &["ls-files", "--error-unmatch", "Cargo.toml"]).is_some();
     let (detected, watched) = if tracked {
-        (detect(manifest_dir), repository_paths(manifest_dir))
+        (
+            detect(manifest_dir, scope),
+            watched_paths(manifest_dir, scope),
+        )
     } else {
         (Detected::default(), vec![manifest_dir.join("build.rs")])
     };
@@ -92,27 +128,20 @@ where
     return lines;
 }
 
-fn detect(manifest_dir: &Path) -> Detected {
-    let version =
-        git_line(manifest_dir, &["describe", "--tags", "--match", "v[0-9]*"]).map(|tag| {
-            return tag.strip_prefix('v').map(str::to_owned).unwrap_or(tag);
-        });
-    let Some(commit) = git_line(manifest_dir, &["rev-parse", "--short", "HEAD"]) else {
+fn detect(manifest_dir: &Path, scope: Scope) -> Detected {
+    let version = match scope {
+        Scope::Repository => git_line(manifest_dir, &["describe", "--tags", "--match", "v[0-9]*"])
+            .map(|tag| {
+                return tag.strip_prefix('v').map(str::to_owned).unwrap_or(tag);
+            }),
+        Scope::Package => None,
+    };
+    let Some((commit, date)) = last_commit(manifest_dir, scope) else {
         return Detected {
             version,
             ..Detected::default()
         };
     };
-    let date = git_line(
-        manifest_dir,
-        &[
-            "show",
-            "--no-patch",
-            "--no-show-signature",
-            "--format=%cs",
-            "HEAD",
-        ],
-    );
     // Without `--no-optional-locks`, `status` may rewrite the watched index.
     let dirty = git(
         manifest_dir,
@@ -121,6 +150,8 @@ fn detect(manifest_dir: &Path) -> Detected {
             "status",
             "--porcelain",
             "--untracked-files=no",
+            "--",
+            scope.pathspec(),
         ],
     )
     .map(|changes| return (!changes.is_empty()).to_string());
@@ -133,7 +164,27 @@ fn detect(manifest_dir: &Path) -> Detected {
     };
 }
 
-fn repository_paths(manifest_dir: &Path) -> Vec<PathBuf> {
+// The short hash and date of `HEAD`, or of the last commit that touched the package.
+fn last_commit(manifest_dir: &Path, scope: Scope) -> Option<(String, Option<String>)> {
+    let mut args = vec![
+        "log",
+        "--max-count=1",
+        "--no-show-signature",
+        "--format=%h %cs",
+        "HEAD",
+    ];
+    if scope == Scope::Package {
+        args.extend(["--", scope.pathspec()]);
+    }
+
+    let line = git_line(manifest_dir, &args)?;
+    return Some(match line.split_once(' ') {
+        Some((commit, date)) => (commit.to_owned(), Some(date.to_owned())),
+        None => (line, None),
+    });
+}
+
+fn watched_paths(manifest_dir: &Path, scope: Scope) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
     // `reftable` holds the refs of repositories that do not use the `refs` files.
@@ -143,8 +194,7 @@ fn repository_paths(manifest_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
-    // `:/` lists the whole repository, relative to the package directory.
-    if let Some(files) = git(manifest_dir, &["ls-files", "-z", "--", ":/"]) {
+    if let Some(files) = git(manifest_dir, &["ls-files", "-z", "--", scope.pathspec()]) {
         for file in files.split(|byte| return *byte == 0) {
             if let Ok(file) = str::from_utf8(file) {
                 if !file.is_empty() {
