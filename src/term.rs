@@ -1,14 +1,56 @@
 //! Terminal detection, ANSI color policy, cursor restoration, `SIGPIPE`, and confirmations.
+//!
+//! Guards from [`CursorGuard::stdout`] and [`CursorGuard::stderr`] are also restored by
+//! `SIGINT`, `SIGTERM`, `SIGHUP`, panics and `process::exit`.
 
 use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal, Stderr, Stdout, Write};
+#[cfg(unix)]
+use std::mem;
+use std::panic;
+#[cfg(unix)]
+use std::ptr;
+use std::sync::Once;
+#[cfg(unix)]
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use thiserror::Error;
 
-use crate::cli::{EXIT_USAGE, exit_code_for_io};
+#[cfg(all(unix, panic = "abort"))]
+use crate::cli::EXIT_ERROR;
+use crate::cli::{CODE_INTERNAL_ERROR, EXIT_USAGE, JsonError, exit_code_for_io};
+#[cfg(unix)]
+use crate::signal;
+
+const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+// Live registered guards per stream, read by signal handlers.
+static ALT_SCREENS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static HIDDEN_CURSORS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+// Bumped when the registered state is written back while guards are still alive, after
+// which those guards have nothing left to restore.
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
+static JSON_RUNS: AtomicUsize = AtomicUsize::new(0);
+// The mode of standard input to go back to. It is never freed, because a handler on
+// another thread may still be reading it.
+#[cfg(unix)]
+static SAVED_MODE: AtomicPtr<libc::termios> = AtomicPtr::new(ptr::null_mut());
+
+#[derive(Debug, Clone, Copy)]
+enum Stream {
+    Stdout = 0,
+    Stderr = 1,
+}
+
+fn count(counts: &[AtomicUsize; 2], stream: Stream) -> Option<&AtomicUsize> {
+    return counts.get(stream as usize);
+}
 
 /// Determines whether ANSI color output should be enabled for the current environment.
 ///
@@ -73,15 +115,41 @@ pub fn escape_controls(text: &str) -> Cow<'_, str> {
 }
 
 pub(crate) fn needs_escape(ch: char) -> bool {
-    return ch.is_control()
-        || matches!(
-            ch,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        );
+    return ch.is_control() || is_bidi_control(ch);
+}
+
+const fn is_bidi_control(ch: char) -> bool {
+    return matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    );
+}
+
+// Serialized JSON has these characters only inside strings, where `\uXXXX` decodes to
+// the same value.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+pub(crate) fn escape_bidi(json: String) -> String {
+    if !json.chars().any(is_bidi_control) {
+        return json;
+    }
+
+    let mut escaped = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if is_bidi_control(ch) {
+            let _ = write!(escaped, "\\u{:04x}", u32::from(ch));
+        } else {
+            escaped.push(ch);
+        }
+    }
+
+    return escaped;
 }
 
 #[expect(
@@ -200,14 +268,18 @@ pub fn reset_sigpipe() {
 
 /// RAII guard tracking hidden-cursor and alternate-screen terminal state.
 ///
-/// Always call [`CursorGuard::restore`] explicitly before calling `std::process::exit`
-/// (for example on `SIGINT` exit `130`), because `process::exit` skips destructors.
+/// Guards on standard output and standard error are restored even when destructors do
+/// not run. A guard over another writer is not, so call [`CursorGuard::restore`] before
+/// `std::process::exit`.
 #[derive(Debug)]
 pub struct CursorGuard<W: Write> {
     writer: W,
     is_tty: bool,
     cursor_hidden: bool,
     alt_screen: bool,
+    stream: Option<Stream>,
+    cursor_epoch: usize,
+    alt_epoch: usize,
 }
 
 impl CursorGuard<Stdout> {
@@ -216,7 +288,9 @@ impl CursorGuard<Stdout> {
     pub fn stdout() -> Self {
         let out = io::stdout();
         let is_tty = out.is_terminal();
-        return Self::new(out, is_tty);
+        let mut guard = Self::new(out, is_tty);
+        guard.stream = Some(Stream::Stdout);
+        return guard;
     }
 }
 
@@ -226,7 +300,9 @@ impl CursorGuard<Stderr> {
     pub fn stderr() -> Self {
         let err = io::stderr();
         let is_tty = err.is_terminal();
-        return Self::new(err, is_tty);
+        let mut guard = Self::new(err, is_tty);
+        guard.stream = Some(Stream::Stderr);
+        return guard;
     }
 }
 
@@ -239,6 +315,9 @@ impl<W: Write> CursorGuard<W> {
             is_tty,
             cursor_hidden: false,
             alt_screen: false,
+            stream: None,
+            cursor_epoch: 0,
+            alt_epoch: 0,
         };
     }
 
@@ -251,9 +330,11 @@ impl<W: Write> CursorGuard<W> {
         if !self.is_tty || self.cursor_hidden {
             return Ok(());
         }
+        // Registered before the write, so a signal in between still restores.
+        self.cursor_epoch = self.register(&HIDDEN_CURSORS);
+        self.cursor_hidden = true;
         self.writer.write_all(b"\x1b[?25l")?;
         self.writer.flush()?;
-        self.cursor_hidden = true;
         return Ok(());
     }
 
@@ -266,9 +347,10 @@ impl<W: Write> CursorGuard<W> {
         if !self.is_tty || self.alt_screen {
             return Ok(());
         }
+        self.alt_epoch = self.register(&ALT_SCREENS);
+        self.alt_screen = true;
         self.writer.write_all(b"\x1b[?1049h")?;
         self.writer.flush()?;
-        self.alt_screen = true;
         return Ok(());
     }
 
@@ -279,22 +361,55 @@ impl<W: Write> CursorGuard<W> {
     ///
     /// Returns any underlying write or flush error.
     pub fn restore(&mut self) -> io::Result<()> {
-        let mut wrote = false;
+        // A second "leave the alternate screen" would move the cursor back over what
+        // was printed since, such as a panic message.
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        let registered = self.stream.is_some();
+        let alt_screen = self.alt_screen && !(registered && self.alt_epoch != epoch);
+        let cursor_hidden = self.cursor_hidden && !(registered && self.cursor_epoch != epoch);
+        self.alt_screen = false;
+        self.cursor_hidden = false;
 
-        if self.alt_screen {
-            self.alt_screen = false;
-            self.writer.write_all(b"\x1b[?1049l")?;
-            wrote = true;
+        let written = self.write_restore(alt_screen, cursor_hidden);
+
+        // Deregistered after the write, so a signal in between still restores.
+        if alt_screen {
+            self.deregister(&ALT_SCREENS);
         }
-        if self.cursor_hidden {
-            self.cursor_hidden = false;
-            self.writer.write_all(b"\x1b[?25h")?;
-            wrote = true;
+
+        if cursor_hidden {
+            self.deregister(&HIDDEN_CURSORS);
         }
-        if wrote {
+
+        return written;
+    }
+
+    fn write_restore(&mut self, alt_screen: bool, cursor_hidden: bool) -> io::Result<()> {
+        if alt_screen {
+            self.writer.write_all(LEAVE_ALT_SCREEN)?;
+        }
+        if cursor_hidden {
+            self.writer.write_all(SHOW_CURSOR)?;
+        }
+        if alt_screen || cursor_hidden {
             self.writer.flush()?;
         }
         return Ok(());
+    }
+
+    fn register(&self, counts: &[AtomicUsize; 2]) -> usize {
+        if let Some(count) = self.stream.and_then(|stream| return count(counts, stream)) {
+            install_restore_hooks();
+
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        return EPOCH.load(Ordering::SeqCst);
+    }
+
+    fn deregister(&self, counts: &[AtomicUsize; 2]) {
+        if let Some(count) = self.stream.and_then(|stream| return count(counts, stream)) {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Returns `true` if the cursor is currently hidden by this guard.
@@ -325,6 +440,214 @@ impl<W: Write> CursorGuard<W> {
 impl<W: Write> Drop for CursorGuard<W> {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+// Puts signal handlers, the panic hook and the exit handler in place, once each.
+fn install_restore_hooks() {
+    #[cfg(unix)]
+    signal::install_terminating();
+
+    install_panic_hook();
+}
+
+pub(crate) fn install_panic_hook() {
+    // The hook cannot be changed while unwinding.
+    if thread::panicking() {
+        return;
+    }
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: `restore_at_exit` has the signature `atexit` expects, never
+            // unwinds, and only reads statics.
+            let _ = unsafe { libc::atexit(restore_at_exit) };
+        }
+
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            restore_and_release(true);
+
+            if JSON_RUNS.load(Ordering::SeqCst) == 0 {
+                previous(info);
+                return;
+            }
+            // Without unwinding the runner never regains control to report the panic.
+            #[cfg(all(unix, panic = "abort"))]
+            {
+                report_panic_as_json();
+                // SAFETY: `_exit` takes any status and does not return.
+                unsafe { libc::_exit(EXIT_ERROR) };
+            }
+        }));
+    });
+}
+
+/// Restores like [`restore_terminal`] for a process that carries on, so that live
+/// guards do not restore a second time.
+pub(crate) fn restore_and_release(mode: bool) {
+    restore_terminal(mode);
+
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+
+    for count in ALT_SCREENS.iter().chain(&HIDDEN_CURSORS) {
+        count.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Writes the JSON envelope that stands in for the panic message.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "nothing is left to do when standard error itself fails"
+)]
+pub(crate) fn report_panic_as_json() {
+    let envelope = JsonError::new(CODE_INTERNAL_ERROR, "the program failed unexpectedly");
+    let _ = io::stderr().write_all(envelope.to_json_pretty_line().as_bytes());
+}
+
+/// Hides panic messages for as long as the value lives.
+pub(crate) struct QuietPanics(());
+
+impl QuietPanics {
+    pub(crate) fn new() -> Self {
+        JSON_RUNS.fetch_add(1, Ordering::SeqCst);
+        return Self(());
+    }
+}
+
+impl Drop for QuietPanics {
+    fn drop(&mut self) {
+        JSON_RUNS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn restore_at_exit() {
+    restore_terminal(true);
+}
+
+/// The terminal mode of standard input, saved for as long as the value lives.
+pub(crate) struct SavedMode {
+    #[cfg(unix)]
+    owner: bool,
+}
+
+impl SavedMode {
+    /// Saves nothing when standard input is not a terminal, when the process is in the
+    /// background, or when an outer value already holds the mode.
+    #[cfg(unix)]
+    pub(crate) fn save() -> Self {
+        if !in_foreground(libc::STDIN_FILENO) || !SAVED_MODE.load(Ordering::SeqCst).is_null() {
+            return Self { owner: false };
+        }
+        // SAFETY: A zeroed `termios` is a valid output buffer for `tcgetattr`.
+        let mut mode: libc::termios = unsafe { mem::zeroed() };
+        // SAFETY: `mode` is writable, and `tcgetattr` fails on anything but a terminal.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &raw mut mode) } != 0 {
+            return Self { owner: false };
+        }
+        SAVED_MODE.store(Box::into_raw(Box::new(mode)), Ordering::SeqCst);
+        return Self { owner: true };
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn save() -> Self {
+        return Self {};
+    }
+
+    /// Forgets the saved mode.
+    pub(crate) fn release(self) {}
+}
+
+#[cfg(unix)]
+impl Drop for SavedMode {
+    fn drop(&mut self) {
+        if self.owner {
+            SAVED_MODE.store(ptr::null_mut(), Ordering::SeqCst);
+        }
+    }
+}
+
+/// Restores what live guards changed, and the saved terminal mode when `mode` is set.
+///
+/// Async-signal-safe: it only loads atomics and calls `tcgetpgrp`, `getpgrp`,
+/// `tcsetattr`, `poll` and `write`. Guards stay registered, so calling it again writes
+/// the same bytes again.
+#[cfg(unix)]
+pub(crate) fn restore_terminal(mode: bool) {
+    let saved = SAVED_MODE.load(Ordering::SeqCst);
+
+    if mode && !saved.is_null() && in_foreground(libc::STDIN_FILENO) {
+        // SAFETY: A non-null `SAVED_MODE` points to an initialized `termios` that is
+        // never freed or written again.
+        let _ = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved) };
+    }
+
+    for (stream, fd) in [
+        (Stream::Stdout, libc::STDOUT_FILENO),
+        (Stream::Stderr, libc::STDERR_FILENO),
+    ] {
+        let alt_screen = count(&ALT_SCREENS, stream)
+            .is_some_and(|count| return count.load(Ordering::SeqCst) > 0);
+        let cursor_hidden = count(&HIDDEN_CURSORS, stream)
+            .is_some_and(|count| return count.load(Ordering::SeqCst) > 0);
+        if !(alt_screen || cursor_hidden) || !in_foreground(fd) {
+            continue;
+        }
+        if alt_screen {
+            write_to_terminal(fd, LEAVE_ALT_SCREEN);
+        }
+
+        if cursor_hidden {
+            write_to_terminal(fd, SHOW_CURSOR);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restore_terminal(_mode: bool) {
+    let streams: [(Stream, &mut dyn Write); 2] = [
+        (Stream::Stdout, &mut io::stdout()),
+        (Stream::Stderr, &mut io::stderr()),
+    ];
+    for (stream, writer) in streams {
+        for (counts, bytes) in [
+            (&ALT_SCREENS, LEAVE_ALT_SCREEN),
+            (&HIDDEN_CURSORS, SHOW_CURSOR),
+        ] {
+            if count(counts, stream).is_some_and(|count| return count.load(Ordering::SeqCst) > 0) {
+                drop(writer.write_all(bytes));
+            }
+        }
+        drop(writer.flush());
+    }
+}
+
+// A background process that touches its terminal is stopped, and would change the
+// mode under the foreground program. A descriptor that is not the controlling terminal
+// has no process group to compare.
+#[cfg(unix)]
+fn in_foreground(fd: libc::c_int) -> bool {
+    // SAFETY: Both calls take no pointers and are async-signal-safe.
+    let (foreground, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
+    return foreground < 0 || foreground == own;
+}
+
+#[cfg(unix)]
+fn write_to_terminal(fd: libc::c_int, bytes: &[u8]) {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // A stopped terminal must not keep a signal from ending the process.
+    // SAFETY: `poll` points to one initialized `pollfd`.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, 100) };
+
+    if ready > 0 && poll.revents & libc::POLLOUT != 0 {
+        // SAFETY: `bytes` is readable for the length passed.
+        let _ = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
     }
 }
 

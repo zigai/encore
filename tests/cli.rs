@@ -1,18 +1,22 @@
 //! Integration tests for `encore::cli`.
 
+use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::builder::TypedValueParser;
+use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use encore::cli::{
     CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, ExitOutput, JsonError,
     ParseOutcome, PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe,
-    parse_from, parse_from_with, prepare, validate_command_tree, write_json, write_json_line,
+    parse_command_from, parse_from, parse_from_with, prepare, validate_command_tree, write_json,
+    write_json_line,
 };
 
 #[derive(Debug, Parser)]
@@ -885,4 +889,278 @@ fn group_invoked_with_only_a_flag_prints_its_help() {
         parsed.error.hint.as_deref(),
         Some("Run 'loud config --help' for details.")
     );
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    return value
+        .parse()
+        .map_err(|error| return format!("'{value}' is not a port: {error}"));
+}
+
+#[derive(Clone)]
+struct KeyParser;
+
+impl TypedValueParser for KeyParser {
+    type Value = String;
+
+    // Reports without naming the argument, as a parser written by hand may.
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        return Err(cmd.clone().error(
+            ErrorKind::ValueValidation,
+            format!("malformed key {}", value.to_string_lossy()),
+        ));
+    }
+}
+
+fn env_command() -> clap::Command {
+    let level = Arg::new("level")
+        .long("level")
+        .env("ENCORE_TEST_LEVEL")
+        .value_parser(["low", "high"]);
+    return clap::Command::new("demo")
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+        .arg(level)
+        .subcommand(
+            clap::Command::new("serve")
+                .arg(
+                    Arg::new("port")
+                        .long("port")
+                        .env("ENCORE_TEST_PORT")
+                        .value_parser(parse_port),
+                )
+                .arg(
+                    Arg::new("color")
+                        .long("color")
+                        .env("ENCORE_TEST_COLOR")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("tags")
+                        .long("tags")
+                        .env("ENCORE_TEST_TAGS")
+                        .value_delimiter(',')
+                        .value_parser(["a", "b"]),
+                ),
+        )
+        .subcommand(
+            clap::Command::new("sign").arg(
+                Arg::new("key")
+                    .long("key")
+                    .env("ENCORE_TEST_KEY")
+                    .value_parser(KeyParser),
+            ),
+        )
+        .subcommand(
+            clap::Command::new("open").arg(
+                Arg::new("target")
+                    .env("ENCORE_TEST_TARGET")
+                    .value_parser(parse_port),
+            ),
+        );
+}
+
+fn rejection(args: &[&str]) -> ExitOutput {
+    return match parse_command_from(env_command(), args) {
+        ParseOutcome::Exit(out) => out,
+        ParseOutcome::Parsed(matches) => panic!("expected a rejection, got {matches:?}"),
+    };
+}
+
+// Runs this test again in a child process that has `variables`, because changing the
+// environment of a running test is unsound.
+fn in_child_with(test: &str, variables: &[(&str, &str)]) -> bool {
+    if env::var_os("ENCORE_TEST_CHILD").is_some() {
+        return true;
+    }
+    let child = Command::new(env::current_exe().expect("test binary path"))
+        .args(["--exact", test])
+        .env("ENCORE_TEST_CHILD", "1")
+        .envs(variables.iter().copied())
+        .output()
+        .expect("run test binary");
+    let report = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+    return false;
+}
+
+#[test]
+fn rejected_environment_values_are_not_repeated() {
+    let inside = in_child_with(
+        "rejected_environment_values_are_not_repeated",
+        &[
+            ("ENCORE_TEST_PORT", "hunter2-port"),
+            ("ENCORE_TEST_TAGS", "a,hunter2-tag"),
+            ("ENCORE_TEST_KEY", "hunter2-key"),
+            ("ENCORE_TEST_TARGET", "hunter2-target"),
+        ],
+    );
+    if !inside {
+        return;
+    }
+
+    // Each command has one bad variable or the first one clap reads.
+    for (args, variable, argument) in [
+        (&["demo", "sign"][..], "ENCORE_TEST_KEY", "--key <key>"),
+        (&["demo", "open"], "ENCORE_TEST_TARGET", "[target]"),
+        (&["demo", "serve"], "ENCORE_TEST_PORT", "--port <port>"),
+        (
+            &["demo", "serve", "--port", "1"],
+            "ENCORE_TEST_TAGS",
+            "--tags <tags>",
+        ),
+    ] {
+        let message = format!("invalid value in environment variable {variable} for '{argument}'");
+        let text = rejection(args);
+        assert_eq!(text.exit_code, EXIT_USAGE);
+        assert!(text.stderr.contains(&message), "{args:?}: {}", text.stderr);
+        assert!(!text.stderr.contains("hunter2"), "{}", text.stderr);
+
+        let mut with_json = args.to_vec();
+        with_json.insert(1, "--json");
+        let json = rejection(&with_json);
+        let parsed: JsonError = serde_json::from_str(&json.stderr).expect("JSON error");
+        assert_eq!(parsed.error.code, "invalid_argument");
+        assert!(
+            parsed.error.message.starts_with(&message),
+            "{}",
+            json.stderr
+        );
+        assert!(!json.stderr.contains("hunter2"), "{}", json.stderr);
+    }
+
+    let text = rejection(&["demo", "serve", "--port", "1"]);
+    assert!(
+        text.stderr.contains("[possible values: a, b]"),
+        "{}",
+        text.stderr
+    );
+}
+
+#[test]
+fn rejected_environment_values_of_parents_and_flags_are_not_repeated() {
+    let inside = in_child_with(
+        "rejected_environment_values_of_parents_and_flags_are_not_repeated",
+        &[
+            ("ENCORE_TEST_LEVEL", "hunter2-level"),
+            ("ENCORE_TEST_COLOR", "hunter2-color"),
+        ],
+    );
+    if !inside {
+        return;
+    }
+
+    let parent = rejection(&["demo", "open"]);
+    assert!(
+        parent.stderr.contains("ENCORE_TEST_LEVEL"),
+        "{}",
+        parent.stderr
+    );
+    assert!(!parent.stderr.contains("hunter2"), "{}", parent.stderr);
+
+    let flag = rejection(&["demo", "--level", "low", "serve"]);
+    assert!(flag.stderr.contains("ENCORE_TEST_COLOR"), "{}", flag.stderr);
+    assert!(!flag.stderr.contains("hunter2"), "{}", flag.stderr);
+}
+
+#[test]
+fn a_conflict_with_an_environment_value_keeps_its_own_message() {
+    let inside = in_child_with(
+        "a_conflict_with_an_environment_value_keeps_its_own_message",
+        &[("ENCORE_TEST_LEVEL", "low"), ("ENCORE_TEST_QUIET", "true")],
+    );
+    if !inside {
+        return;
+    }
+
+    let quiet = Arg::new("quiet")
+        .long("quiet")
+        .env("ENCORE_TEST_QUIET")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("level");
+    let outcome = parse_command_from(env_command().arg(quiet), ["demo", "serve"]);
+    let ParseOutcome::Exit(out) = outcome else {
+        panic!("expected a conflict");
+    };
+    assert!(out.stderr.contains("cannot be used with"), "{}", out.stderr);
+}
+
+#[test]
+fn rejected_command_line_values_are_still_shown() {
+    let inside = in_child_with(
+        "rejected_command_line_values_are_still_shown",
+        &[
+            ("ENCORE_TEST_LEVEL", "low"),
+            ("ENCORE_TEST_PORT", "80"),
+            ("ENCORE_TEST_TARGET", "80"),
+        ],
+    );
+    if !inside {
+        return;
+    }
+
+    for args in [
+        &["demo", "--level", "typed-value", "serve"][..],
+        &["demo", "--level=typed-value", "serve"],
+        &["demo", "serve", "--port", "typed-value"],
+        &["demo", "open", "typed-value"],
+        &["demo", "open", "--", "typed-value"],
+    ] {
+        let out = rejection(args);
+        assert!(
+            out.stderr.contains("typed-value"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("environment variable"),
+            "{args:?}: {}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn json_output_escapes_bidirectional_controls_without_changing_the_value() {
+    let hostile = "a\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}z é \\u202e";
+    let value = BTreeMap::from([(hostile.to_owned(), vec![hostile.to_owned()])]);
+
+    let mut pretty = Vec::new();
+    write_json(&mut pretty, &value).expect("write");
+
+    let mut line = Vec::new();
+    write_json_line(&mut line, &value).expect("write");
+
+    let envelope = JsonError::with_hint("code", hostile, hostile)
+        .to_json_pretty()
+        .expect("serialize");
+
+    for rendered in [
+        String::from_utf8(pretty).expect("utf8"),
+        String::from_utf8(line).expect("utf8"),
+        envelope,
+    ] {
+        assert!(
+            !rendered.chars().any(|ch| return matches!(
+                ch,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )),
+            "{rendered}"
+        );
+        let decoded: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
+        let text = decoded.to_string();
+        assert!(
+            text.contains('\u{202e}') && text.contains("é \\\\u202e"),
+            "{text}"
+        );
+    }
 }

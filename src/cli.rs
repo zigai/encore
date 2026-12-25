@@ -7,12 +7,14 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::ptr;
 
-use clap::error::{ContextKind, ErrorKind};
-use clap::{Arg, ArgAction, Command, Parser};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Arg, ArgAction, ArgMatches, Command, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::term::escape_bidi;
 use crate::version::VersionInfo;
 
 /// Clean success exit code.
@@ -354,30 +356,93 @@ where
     S: Into<OsString>,
 {
     let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+    let (_, outcome) = parse_invocation(T::command(), &args, opts, |matches| {
+        return T::from_arg_matches(&matches);
+    });
+    return outcome;
+}
+
+/// Parses process arguments for a [`Command`] built at runtime, with [`prepare`] applied.
+#[must_use]
+pub fn parse_command(cmd: Command) -> ParseOutcome<ArgMatches> {
+    return parse_command_from(cmd, env::args_os());
+}
+
+/// Parses process arguments for a [`Command`] with explicit [`PrepareOptions`].
+#[must_use]
+pub fn parse_command_with(cmd: Command, opts: PrepareOptions) -> ParseOutcome<ArgMatches> {
+    return parse_command_from_with(cmd, env::args_os(), opts);
+}
+
+/// Parses an iterator of arguments for a [`Command`], with [`prepare`] applied.
+#[must_use]
+pub fn parse_command_from<I, S>(cmd: Command, itr: I) -> ParseOutcome<ArgMatches>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    return parse_command_from_with(cmd, itr, PrepareOptions::default());
+}
+
+/// Parses an iterator of arguments for a [`Command`] with explicit [`PrepareOptions`].
+#[must_use]
+pub fn parse_command_from_with<I, S>(
+    cmd: Command,
+    itr: I,
+    opts: PrepareOptions,
+) -> ParseOutcome<ArgMatches>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+    let (_, outcome) = parse_invocation(cmd, &args, opts, Ok);
+    return outcome;
+}
+
+// What the runner needs to know about an invocation to report its failures.
+pub(crate) struct Invocation {
+    pub(crate) json: bool,
+    pub(crate) app_name: String,
+    pub(crate) command_path: String,
+    pub(crate) usage: String,
+}
+
+pub(crate) fn parse_invocation<T>(
+    cmd: Command,
+    args: &[OsString],
+    opts: PrepareOptions,
+    extract: impl FnOnce(ArgMatches) -> Result<T, clap::Error>,
+) -> (Invocation, ParseOutcome<T>) {
     let version = opts.version.clone();
-    let cmd = prepare_with(T::command(), opts);
+    let cmd = prepare_with(cmd, opts);
 
     let mut built = cmd.clone();
-    set_bin_name_like_clap(&mut built, &args);
+    set_bin_name_like_clap(&mut built, args);
     built.build();
-    let scan = scan_command_args(&built, &args);
+    let mut scan = scan_command_args(&built, args);
 
-    if let Some(help_text) = scan.help_subcommand_output {
-        return ParseOutcome::Exit(ExitOutput {
+    let invocation = Invocation {
+        json: scan.json_mode,
+        app_name: built.get_name().to_owned(),
+        command_path: scan.cmd_path.clone(),
+        usage: scan.leaf_cmd.clone().render_usage().to_string(),
+    };
+
+    if let Some(help_text) = scan.help_subcommand_output.take() {
+        let outcome = ParseOutcome::Exit(ExitOutput {
             stdout: help_text,
             stderr: String::new(),
             exit_code: EXIT_OK,
         });
+        return (invocation, outcome);
     }
 
-    let parsed = cmd.try_get_matches_from(&args).and_then(|matches| {
-        return T::from_arg_matches(&matches);
-    });
-
-    return match parsed {
+    let outcome = match cmd.try_get_matches_from(args).and_then(extract) {
         Ok(parsed) => ParseOutcome::Parsed(parsed),
         Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
     };
+    return (invocation, outcome);
 }
 
 // Help that encore renders itself must name the binary the way clap would.
@@ -400,6 +465,17 @@ struct CommandScan<'cmd> {
     version_cmd: Option<&'cmd Command>,
     help_subcommand_output: Option<String>,
     json_mode: bool,
+    // The commands the invocation passed through, the arguments given on the command
+    // line, and the command line itself.
+    commands: Vec<&'cmd Command>,
+    seen: Vec<SeenArg<'cmd>>,
+    args: &'cmd [OsString],
+}
+
+#[derive(Clone, Copy)]
+struct SeenArg<'cmd> {
+    command: &'cmd Command,
+    arg: &'cmd Arg,
 }
 
 #[derive(Clone, Copy)]
@@ -429,6 +505,8 @@ struct Scanner<'cmd> {
     help_output: Option<String>,
     version_cmd: Option<&'cmd Command>,
     json_flag: Option<bool>,
+    commands: Vec<&'cmd Command>,
+    seen: Vec<SeenArg<'cmd>>,
 }
 
 impl<'cmd> Scanner<'cmd> {
@@ -444,6 +522,8 @@ impl<'cmd> Scanner<'cmd> {
             help_output: None,
             version_cmd: None,
             json_flag: None,
+            commands: vec![root],
+            seen: Vec::new(),
         };
     }
 
@@ -512,6 +592,7 @@ impl<'cmd> Scanner<'cmd> {
             });
         }
         self.current = sub;
+        self.commands.push(sub);
         self.expecting = Expecting::Nothing;
         self.position = 1;
         self.valid_arg_found = false;
@@ -644,6 +725,10 @@ impl<'cmd> Scanner<'cmd> {
 
     fn see_flag(&mut self, arg: &'cmd Arg, attached: Option<&str>) {
         self.valid_arg_found = true;
+        self.seen.push(SeenArg {
+            command: self.flag_cmd(),
+            arg,
+        });
         if matches!(arg.get_action(), ArgAction::Version) {
             let cmd = self.flag_cmd();
             self.version_cmd.get_or_insert(cmd);
@@ -731,6 +816,10 @@ impl<'cmd> Scanner<'cmd> {
         }
 
         self.valid_arg_found = true;
+        self.seen.push(SeenArg {
+            command: self.current,
+            arg,
+        });
         let terminated = is_terminator(arg, token);
 
         if !terminated && is_multiple(arg) {
@@ -793,7 +882,7 @@ impl<'cmd> Scanner<'cmd> {
     }
 }
 
-fn scan_command_args<'cmd>(built: &'cmd Command, args: &[OsString]) -> CommandScan<'cmd> {
+fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> CommandScan<'cmd> {
     let mut scanner = Scanner::new(built);
     let binary_names = usize::from(!built.is_no_binary_name_set());
     let mut tokens = args.iter().skip(binary_names).peekable();
@@ -816,6 +905,9 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &[OsString]) -> CommandSc
         version_cmd: scanner.version_cmd,
         help_subcommand_output: scanner.help_output,
         json_mode,
+        commands: scanner.commands,
+        seen: scanner.seen,
+        args,
     };
 }
 
@@ -992,7 +1084,9 @@ fn format_clap_error(
             let mut leaf_cmd = scan.leaf_cmd.clone();
             let bin_name = scan.root_cmd.get_name();
             let hint = format!("Run '{cmd_path} --help' for details.");
-            let message = extract_concise_message(err);
+            let env_message = rejected_env_message(scan, err);
+            let from_env = env_message.is_some();
+            let message = env_message.unwrap_or_else(|| return extract_concise_message(err));
 
             if scan.json_mode {
                 let payload = JsonError::with_hint(CODE_INVALID_ARGUMENT, message, hint);
@@ -1004,9 +1098,11 @@ fn format_clap_error(
                 };
             }
 
-            let usage = extract_usage(err).unwrap_or_else(|| {
-                return leaf_cmd.render_usage().to_string();
-            });
+            let usage = extract_usage(err)
+                .filter(|_| return !from_env)
+                .unwrap_or_else(|| {
+                    return leaf_cmd.render_usage().to_string();
+                });
             let usage = usage.trim();
             let stderr = format!("{bin_name}: {message}\n\n{usage}\n\n{hint}\n");
 
@@ -1017,6 +1113,99 @@ fn format_clap_error(
             };
         }
     }
+}
+
+// Whether `rejected` is on the command line and is not what the variable holds, for
+// spellings the scan does not follow, such as after `--` or an inferred long flag.
+fn was_typed(args: &[OsString], arg: &Arg, variable: &str, rejected: Option<&str>) -> bool {
+    let Some(rejected) = rejected.filter(|rejected| return !rejected.is_empty()) else {
+        return false;
+    };
+    let from_variable = arg.get_value_delimiter().map_or_else(
+        || return variable == rejected,
+        |delimiter| {
+            return variable
+                .split(delimiter)
+                .any(|piece| return piece == rejected);
+        },
+    );
+    return !from_variable
+        && args
+            .iter()
+            .skip(1)
+            .any(|token| return token.to_string_lossy().ends_with(rejected));
+}
+
+// Clap's message repeats the rejected value, and an environment value may be a secret,
+// so such a rejection gets a message of its own.
+fn rejected_env_message(scan: &CommandScan<'_>, err: &clap::Error) -> Option<String> {
+    let context = |kind| {
+        return match err.get(kind) {
+            Some(ContextValue::String(text)) => Some(text.as_str()),
+            _ => None,
+        };
+    };
+    let named = context(ContextKind::InvalidArg);
+    let rejected = context(ContextKind::InvalidValue);
+    // Clap's other messages, such as for conflicts, hold no values.
+    let value_error = matches!(
+        err.kind(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::TooManyValues
+    );
+    let known_name = named.is_some_and(|named| {
+        return scan.commands.iter().any(|command| {
+            return command
+                .get_arguments()
+                .any(|arg| return arg.to_string() == named);
+        });
+    });
+    let rendered = err.render().to_string();
+
+    for command in &scan.commands {
+        for arg in command.get_arguments() {
+            let Some(variable) = arg.get_env() else {
+                continue;
+            };
+            let Some(value) = env::var_os(variable) else {
+                continue;
+            };
+            let value = value.to_string_lossy();
+            // A custom parser may report without naming the argument.
+            let culprit = if known_name {
+                value_error && named.is_some_and(|named| return arg.to_string() == named)
+            } else {
+                (value_error || named.is_none())
+                    && !value.is_empty()
+                    && rendered.contains(value.as_ref())
+            };
+            let on_command_line = scan.seen.iter().any(|seen| {
+                return seen.arg.get_id() == arg.get_id()
+                    && (ptr::eq(seen.command, *command) || arg.is_global_set());
+            });
+            if !culprit || on_command_line || was_typed(scan.args, arg, &value, rejected) {
+                continue;
+            }
+
+            let mut message = format!(
+                "invalid value in environment variable {} for '{arg}'",
+                variable.to_string_lossy()
+            );
+            let possible: Vec<String> = arg
+                .get_possible_values()
+                .iter()
+                .filter(|value| return !value.is_hide_set())
+                .map(|value| return value.get_name().to_owned())
+                .collect();
+            if !possible.is_empty() && !matches!(arg.get_action(), ArgAction::SetTrue) {
+                message.push_str("\n  [possible values: ");
+                message.push_str(&possible.join(", "));
+                message.push(']');
+            }
+
+            return Some(message);
+        }
+    }
+    return None;
 }
 
 fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) -> ExitOutput {
@@ -1039,7 +1228,8 @@ fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) ->
     );
 
     return match serde_json::to_string_pretty(&info) {
-        Ok(mut stdout) => {
+        Ok(rendered) => {
+            let mut stdout = escape_bidi(rendered);
             stdout.push('\n');
             ExitOutput {
                 stdout,
@@ -1149,35 +1339,41 @@ impl JsonError {
     ///
     /// Returns [`JsonEncodeError`] if JSON serialization fails.
     pub fn to_json_pretty(&self) -> Result<String, JsonEncodeError> {
-        return serde_json::to_string_pretty(self).map_err(JsonEncodeError::new);
+        return serde_json::to_string_pretty(self)
+            .map(escape_bidi)
+            .map_err(JsonEncodeError::new);
     }
 
-    fn to_json_pretty_line(&self) -> String {
-        return match serde_json::to_string_pretty(self) {
-            Ok(mut text) => {
-                text.push('\n');
-                text
-            }
-            Err(_) => {
-                format!(
+    pub(crate) fn to_json_pretty_line(&self) -> String {
+        return self.to_json_pretty().map_or_else(
+            |_| {
+                return format!(
                     "{{\n  \"error\": {{\n    \"code\": \"{}\",\n    \"message\": \"{}\"\n  }}\n}}\n",
                     self.error.code, self.error.message
-                )
-            }
-        };
+                );
+            },
+            |mut text| {
+                text.push('\n');
+                return text;
+            },
+        );
     }
 }
 
 /// Writes `value` as 2-space indented JSON followed by a newline, safely ignoring `BrokenPipe`.
+///
+/// Bidirectional formatting characters are written as `\uXXXX`, so the text cannot
+/// reorder what a terminal shows.
 ///
 /// # Errors
 ///
 /// Returns an [`io::Error`] if serialization fails or if writing fails with any error
 /// other than [`io::ErrorKind::BrokenPipe`].
 pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
-    let mut rendered = serde_json::to_string_pretty(value).map_err(|err| {
+    let rendered = serde_json::to_string_pretty(value).map_err(|err| {
         return io::Error::new(io::ErrorKind::InvalidData, err);
     })?;
+    let mut rendered = escape_bidi(rendered);
     rendered.push('\n');
     let _ = write_broken_pipe_safe(writer, rendered.as_bytes())?;
     return Ok(());
@@ -1193,9 +1389,10 @@ pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Resu
 /// Returns an [`io::Error`] if serialization fails or if writing fails with any error
 /// other than [`io::ErrorKind::BrokenPipe`].
 pub fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<bool> {
-    let mut rendered = serde_json::to_string(value).map_err(|err| {
+    let rendered = serde_json::to_string(value).map_err(|err| {
         return io::Error::new(io::ErrorKind::InvalidData, err);
     })?;
+    let mut rendered = escape_bidi(rendered);
     rendered.push('\n');
     return write_broken_pipe_safe(writer, rendered.as_bytes());
 }
