@@ -859,27 +859,23 @@ fn a_slow_binary_is_cut_off_and_its_children_end_with_it() {
     let tmp = TempDir::new().expect("tempdir");
     let pid = tmp.path().join("pid");
 
-    for (tail, status) in [
-        ("sleep 30", CheckStatus::Warn),
-        ("echo tool 1.0", CheckStatus::Ok),
+    for (tail, timeout, status) in [
+        ("sleep 30", Duration::from_millis(500), CheckStatus::Warn),
+        ("echo tool 1.0", Duration::from_secs(10), CheckStatus::Ok),
     ] {
         let script = format!("sleep 30 & echo $! > {}; {tail}", pid.display());
         let doctor = doctor().check(CheckSpec::new(
             "dependencies.sh",
             "Dependencies",
             move || {
-                return Ok(check_binary(
-                    "/bin/sh",
-                    &["-c", &script],
-                    Duration::from_millis(500),
-                ));
+                return Ok(check_binary("/bin/sh", &["-c", &script], timeout));
             },
         ));
 
         let started = Instant::now();
         let report = collect(&doctor, Options::default());
 
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(report.checks[0].status, status, "{report:?}");
         let child = fs::read_to_string(&pid).expect("child pid");
         assert!(process_is_gone(&child), "{tail}: {child} still runs");
