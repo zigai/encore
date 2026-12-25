@@ -21,7 +21,7 @@ cargo add --build encore-build --git https://github.com/zigai/encore
 - `encore::cli`: Command-tree normalization (`prepare`, `assert_command_tree`), stream-separated parsing (`parse`, `parse_from`), semantic exit codes, `JsonError`, and broken-pipe-safe JSON and NDJSON writers.
 - `encore::term`: `NO_COLOR`, `NOCOLOR`, and `TERM=dumb` detection, `TIOCGWINSZ` terminal sizing, `SIGPIPE` reset, `CursorGuard`, control character escaping, and `[y/N]` confirmation prompts.
 - `encore::pager`: TTY-aware and height-aware paging honoring `$PAGER` as-is (falling back to `less -FIRX` only when unset), with Unix foreground process-group handoff and silent `EPIPE` handling.
-- `encore::table`: Thin-rule console tables with a single `─` header separator, optional summary row, right-aligned numeric columns, empty-state notices, secondary-column truncation, and escaped control characters in cells.
+- `encore::table`: Thin-rule console tables with a single `─` header separator, optional summary row, right-aligned numeric columns, empty-state notices, truncating or wrapping columns with a shrink order, a narrow-terminal fallback, and escaped control characters in cells.
 - `encore::doctor`: Structured diagnostic reports with `install.path` copy detection, 16-color TTY status rendering, hanging-indent wrapping, home abbreviation, secret separation, and 2-space indented JSON output.
 - `encore::version`: `VersionInfo` and `version_info!()` for `--version` as text or JSON.
 - `encore::xdg`: Config, data, cache, state, and runtime directories, with the source of each path.

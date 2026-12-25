@@ -197,9 +197,9 @@ pub fn stdout_width() -> Option<usize> {
 /// Thin-rule console table with a single `─` header separator and zero vertical borders.
 ///
 /// Headers, cells, the summary row and the empty message may hold untrusted text.
-/// Rendering keeps SGR
-/// styles and OSC 8 links, closing any a cell leaves open, and escapes every other
-/// control character as [`escape_controls`](crate::term::escape_controls) does.
+/// Rendering keeps SGR styles and OSC 8 links, closing any a cell leaves open, and
+/// escapes every other control character as
+/// [`escape_controls`](crate::term::escape_controls) does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     columns: Vec<Column>,
