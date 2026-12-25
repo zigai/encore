@@ -173,7 +173,7 @@ fn terminal_scenario() {
         }
         "terminated" => {
             let mut group = run_foreground(shell("exec sleep 30", directory)).expect("spawn");
-            assert_eq!(foreground_group().cast_unsigned(), group.id());
+            assert_eq!(u32::try_from(foreground_group()), Ok(group.id()));
             group.terminate().expect("terminate");
         }
         "not-found" => {
