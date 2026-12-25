@@ -15,6 +15,7 @@ use clap_complete::{Shell, generate};
 const NAME: &str = "completion";
 const ARG_ID: &str = "encore_completion";
 const ABOUT: &str = "Generate shell completion scripts";
+const SHELL_HELP: &str = "Shell to write the script for";
 
 const SHELLS: [(&str, Shell); 3] = [
     ("bash", Shell::Bash),
@@ -80,7 +81,7 @@ fn offer_command(mut cmd: Command) -> Command {
     let mut added = Command::new(NAME)
         .about(ABOUT)
         .disable_help_flag(true)
-        .arg(shell_argument().required(true));
+        .arg(shell_argument().required(true).help(SHELL_HELP));
     // The same display order as the first follower sorts before it by name.
     if let Some(first) = followers
         .first()

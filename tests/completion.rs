@@ -293,6 +293,29 @@ fn completion_is_listed_before_doctor_and_help() {
     assert_eq!(listed, ["export", "completion", "doctor", "help"], "{help}");
 }
 
+#[test]
+fn the_shell_argument_is_described_apart_from_the_command() {
+    let help = |style, line: &str| return parse(sample(), style, line).stdout;
+
+    let command = help(Completion::Command, "sample-tool completion --help");
+    let row = command
+        .lines()
+        .find(|line| return line.trim_start().starts_with("<shell>"))
+        .expect("argument row");
+    assert!(row.contains("Shell to write the script for"), "{command}");
+    assert!(
+        command.starts_with("Generate shell completion scripts"),
+        "{command}"
+    );
+
+    let flag = help(Completion::Flag, "sample-tool --help");
+    let row = flag
+        .lines()
+        .find(|line| return line.contains("--completion"))
+        .expect("flag row");
+    assert!(row.contains("Generate shell completion scripts"), "{flag}");
+}
+
 #[cfg(feature = "testing")]
 #[test]
 fn the_contract_accepts_encores_completion_and_reports_a_conflict() {
