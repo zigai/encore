@@ -8,6 +8,10 @@ use crate::term::{needs_escape, push_escaped, terminal_size};
 use crate::width::{Cluster, clusters, visible_width};
 
 const DEFAULT_MIN_WIDTH: usize = 4;
+const CARD_INDENT: usize = 2;
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
 
 /// Horizontal alignment of a table column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +52,8 @@ pub struct Column {
     /// Optional width cap, applied when the table has a width limit. A column
     /// that keeps its content is truncated at the cap.
     pub max_width: Option<usize>,
+    /// Dims the cells when [`TableOptions::color`] is on.
+    pub dim: bool,
 }
 
 impl Column {
@@ -61,6 +67,7 @@ impl Column {
             min_width: None,
             shrink_priority: 0,
             max_width: None,
+            dim: false,
         };
     }
 
@@ -74,6 +81,7 @@ impl Column {
             min_width: None,
             shrink_priority: 0,
             max_width: None,
+            dim: false,
         };
     }
 
@@ -105,6 +113,13 @@ impl Column {
         return self;
     }
 
+    /// Dims this column's cells when [`TableOptions::color`] is on.
+    #[must_use]
+    pub const fn dim(mut self) -> Self {
+        self.dim = true;
+        return self;
+    }
+
     /// Sets an explicit maximum width for this column.
     #[must_use]
     pub const fn max_width(mut self, width: usize) -> Self {
@@ -115,6 +130,10 @@ impl Column {
 
 /// Rendering options for [`Table::render_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switch is independent of the others"
+)]
 pub struct TableOptions {
     /// Maximum line width. Without it nothing is truncated or wrapped.
     pub max_width: Option<usize>,
@@ -126,6 +145,8 @@ pub struct TableOptions {
     pub card_fallback: bool,
     /// Spaces inserted between adjacent columns (defaults to `2`).
     pub column_gap: usize,
+    /// Makes the header bold, the rule dim, and the cells of [`Column::dim`] dim.
+    pub color: bool,
 }
 
 impl Default for TableOptions {
@@ -136,6 +157,7 @@ impl Default for TableOptions {
             full: false,
             card_fallback: false,
             column_gap: 2,
+            color: false,
         };
     }
 }
@@ -172,6 +194,15 @@ impl TableOptions {
     #[must_use]
     pub const fn card_fallback(mut self, card_fallback: bool) -> Self {
         self.card_fallback = card_fallback;
+        return self;
+    }
+
+    /// Styles the header, the rule and dimmed columns. Pass
+    /// [`color_enabled`](crate::term::color_enabled) to follow the terminal and
+    /// `NO_COLOR`.
+    #[must_use]
+    pub const fn color(mut self, color: bool) -> Self {
+        self.color = color;
         return self;
     }
 
@@ -324,22 +355,30 @@ impl Table {
             let too_wide = total_table_width(&widths, gap) > limit;
 
             if too_wide && opts.card_fallback && !rows.is_empty() {
-                return render_cards(&headers, &rows, summary.as_deref());
+                return render_cards(&columns, &rows, summary.as_deref(), limit, opts.color);
             }
         }
 
-        let rule = "─".repeat(total_table_width(&widths, gap));
+        let header_styles = vec![style(BOLD, opts.color); columns.len()];
+        let cell_styles: Vec<&str> = columns
+            .iter()
+            .map(|col| return style(DIM, opts.color && col.dim))
+            .collect();
+        let rule = styled(
+            &"─".repeat(total_table_width(&widths, gap)),
+            style(DIM, opts.color),
+        );
         let mut out = String::new();
-        write_row(&mut out, &headers, &columns, &widths, gap);
+        write_row(&mut out, &headers, &columns, &widths, &header_styles, gap);
         push_line(&mut out, &rule);
 
         for row in &rows {
-            write_row(&mut out, row, &columns, &widths, gap);
+            write_row(&mut out, row, &columns, &widths, &cell_styles, gap);
         }
 
         if let Some(summary) = &summary {
             push_line(&mut out, &rule);
-            write_row(&mut out, summary, &columns, &widths, gap);
+            write_row(&mut out, summary, &columns, &widths, &cell_styles, gap);
         }
 
         return out;
@@ -420,7 +459,42 @@ fn push_line(out: &mut String, line: &str) {
     out.push('\n');
 }
 
-fn write_row(out: &mut String, cells: &[String], columns: &[Column], widths: &[usize], gap: usize) {
+fn style(style: &str, enabled: bool) -> &str {
+    return if enabled { style } else { "" };
+}
+
+// Applies `style` to all of a cleaned `text`, again after each of its own styles,
+// which may have switched it off.
+fn styled(text: &str, style: &str) -> String {
+    if style.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+
+    let mut out = style.to_owned();
+    let mut copied = 0;
+
+    for (position, _) in text.match_indices('\x1b') {
+        let found = text.get(position..).and_then(match_kept_sequence);
+        if let Some((len, KeptSequence::Style(_))) = found {
+            out.push_str(text.get(copied..position + len).unwrap_or_default());
+            out.push_str(style);
+            copied = position + len;
+        }
+    }
+
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out.push_str(RESET);
+    return out;
+}
+
+fn write_row(
+    out: &mut String,
+    cells: &[String],
+    columns: &[Column],
+    widths: &[usize],
+    styles: &[&str],
+    gap: usize,
+) {
     let wrapped: Vec<Vec<String>> = columns
         .iter()
         .zip(widths)
@@ -436,23 +510,24 @@ fn write_row(out: &mut String, cells: &[String], columns: &[Column], widths: &[u
     for line_index in 0..height {
         let mut line = String::new();
 
-        for (index, ((col, &width), lines)) in columns.iter().zip(widths).zip(&wrapped).enumerate()
-        {
+        let cells = columns.iter().zip(widths).zip(&wrapped).zip(styles);
+        for (index, (((col, &width), lines), style)) in cells.enumerate() {
             if index > 0 {
                 line.push_str(&gap_str);
             }
 
             let text = lines.get(line_index).map_or("", String::as_str);
             let pad = " ".repeat(width.saturating_sub(visible_width(text)));
+            let text = styled(text, style);
 
             match col.align {
                 Align::Left => {
-                    line.push_str(text);
+                    line.push_str(&text);
                     line.push_str(&pad);
                 }
                 Align::Right => {
                     line.push_str(&pad);
-                    line.push_str(text);
+                    line.push_str(&text);
                 }
             }
         }
@@ -461,7 +536,14 @@ fn write_row(out: &mut String, cells: &[String], columns: &[Column], widths: &[u
     }
 }
 
-fn render_cards(headers: &[String], rows: &[Vec<String>], summary: Option<&[String]>) -> String {
+// One `Header: value` line per cell, with long values continued under the value.
+fn render_cards(
+    columns: &[Column],
+    rows: &[Vec<String>],
+    summary: Option<&[String]>,
+    limit: usize,
+    color: bool,
+) -> String {
     let mut out = String::new();
 
     for (index, row) in rows.iter().enumerate() {
@@ -469,26 +551,70 @@ fn render_cards(headers: &[String], rows: &[Vec<String>], summary: Option<&[Stri
             out.push('\n');
         }
 
-        for (column, header) in headers.iter().enumerate() {
-            let value = row.get(column).map_or("", String::as_str);
-            push_line(&mut out, &format!("{header}: {value}"));
+        for (position, column) in columns.iter().enumerate() {
+            let value = row.get(position).map_or("", String::as_str);
+            write_field(&mut out, column, value, limit, color);
         }
     }
 
-    let totals: Vec<(&String, &String)> = summary
+    let totals: Vec<(&Column, &String)> = summary
         .into_iter()
-        .flat_map(|cells| return headers.iter().zip(cells))
+        .flat_map(|cells| return columns.iter().zip(cells))
         .filter(|(_, value)| return !value.is_empty())
         .collect();
 
     if !totals.is_empty() {
         out.push('\n');
-        for (header, value) in totals {
-            push_line(&mut out, &format!("{header}: {value}"));
+        for (column, value) in totals {
+            write_field(&mut out, column, value, limit, color);
         }
     }
 
     return out;
+}
+
+fn write_field(out: &mut String, column: &Column, value: &str, limit: usize, color: bool) {
+    let min_width = column.min_width.unwrap_or(DEFAULT_MIN_WIDTH).max(1);
+    let cap = column
+        .max_width
+        .map(|cap| return cap.max(column.min_width.unwrap_or(1)));
+    // A column that keeps its content is cut at its cap, as in the table.
+    let value = match cap {
+        Some(cap) if column.overflow == Overflow::Keep => {
+            cell_lines(value, cap, Overflow::Truncate).concat()
+        }
+        _ => value.to_owned(),
+    };
+
+    let header = styled(&column.header, style(BOLD, color));
+    let label_width = visible_width(&column.header) + 2;
+    let room = limit.saturating_sub(label_width);
+    // Too little room beside the header puts the value on the lines below it.
+    let below = room < min_width && visible_width(&value) > room;
+    let indent = if below { CARD_INDENT } else { label_width };
+    let width = limit.saturating_sub(indent).max(min_width);
+    let width = cap.map_or(width, |cap| return width.min(cap));
+    let overflow = match column.overflow {
+        Overflow::Truncate => Overflow::Truncate,
+        Overflow::Keep | Overflow::Wrap => Overflow::Wrap,
+    };
+    let cell_style = style(DIM, color && column.dim);
+    let mut lines = cell_lines(&value, width, overflow)
+        .into_iter()
+        .map(|line| return styled(&line, cell_style));
+
+    if below {
+        push_line(out, &format!("{header}:"));
+    } else {
+        let first = lines.next().unwrap_or_default();
+        push_line(out, &format!("{header}: {first}"));
+    }
+
+    let indent = " ".repeat(indent);
+
+    for line in lines {
+        push_line(out, &format!("{indent}{line}"));
+    }
 }
 
 fn cell_lines(text: &str, width: usize, overflow: Overflow) -> Vec<String> {

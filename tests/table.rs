@@ -683,7 +683,7 @@ fn escaped_text_stays_escaped_when_wrapped_listed_or_empty() {
 
     assert_eq!(
         table.render_with(limited(3).card_fallback(true)),
-        "v\\x1b: one\\ntwo\\x1b[2J three\n"
+        "v\\x1b:\n  one\\\n  ntwo\n  \\x1b\n  [2J\n  thre\n  e\n"
     );
 
     let empty = Table::new(vec![Column::left("na\x1b[2Jme")]).empty_message("no\x1b[2J");
@@ -767,4 +767,144 @@ fn stdout_width_is_the_terminal_width_and_unset_when_piped() {
     assert!(report(terminal.into()).contains("width=Some(57)"));
     assert!(report(Stdio::piped()).contains("width=None"));
     drop(controller);
+}
+
+fn styled_sample() -> Table {
+    return Table::new(vec![
+        Column::left("name"),
+        Column::right("size"),
+        Column::left("note").dim(),
+    ])
+    .row(["alpha", "1", "\x1b[31mred\x1b[0m and plain"])
+    .row(["beta", "20", ""])
+    .summary(["TOTAL", "21", "two"]);
+}
+
+#[test]
+fn color_makes_the_header_bold_and_the_rule_and_dim_columns_dim() {
+    let plain = styled_sample().render();
+    let colored = styled_sample().render_with(TableOptions::new().color(true));
+    let lines: Vec<&str> = colored.lines().collect();
+
+    assert_eq!(
+        lines[0],
+        "\x1b[1mname\x1b[0m   \x1b[1msize\x1b[0m  \x1b[1mnote\x1b[0m"
+    );
+    assert!(lines[1].starts_with("\x1b[2m─"), "{colored:?}");
+    assert!(lines[1].ends_with("─\x1b[0m"), "{colored:?}");
+    // Dimming starts again after the cell's own reset.
+    assert_eq!(
+        lines[2],
+        "alpha     1  \x1b[2m\x1b[31m\x1b[2mred\x1b[0m\x1b[2m and plain\x1b[0m"
+    );
+    assert_eq!(lines[3], "beta     20");
+    assert_eq!(lines[5], "TOTAL    21  \x1b[2mtwo\x1b[0m");
+
+    let stripped = colored
+        .replace("\x1b[1m", "")
+        .replace("\x1b[2m", "")
+        .replace("\x1b[0m", "")
+        .replace("\x1b[31m", "");
+    let plain_stripped = plain.replace("\x1b[31m", "").replace("\x1b[0m", "");
+    assert_eq!(stripped, plain_stripped);
+    assert!(
+        !plain.contains("\x1b[1m") && !plain.contains("\x1b[2m"),
+        "{plain:?}"
+    );
+}
+
+#[test]
+fn every_wrapped_or_cut_line_of_a_dim_column_is_dim() {
+    for column in [Column::left("note").wrap(), Column::left("note").truncate()] {
+        let table = Table::new(vec![column.dim()]).row(["several words that do not fit"]);
+        let out = table.render_with(limited(12).color(true));
+
+        for line in out.lines().skip(2) {
+            assert!(line.starts_with("\x1b[2m"), "{out:?}");
+            assert!(line.ends_with("\x1b[0m"), "{out:?}");
+        }
+        assert!(out.lines().count() > 2, "{out:?}");
+    }
+}
+
+fn cards(column: Column, value: &str, limit: usize) -> String {
+    // A first column too wide for the limit forces the fallback.
+    return Table::new(vec![Column::left("id"), column])
+        .row(["a-rather-long-identifier-here", value])
+        .render_with(limited(limit).card_fallback(true))
+        .strip_prefix("id: a-rather-long-id\n    entifier-here\n")
+        .expect("the identifier's record")
+        .to_owned();
+}
+
+#[test]
+fn records_wrap_long_values_under_the_value() {
+    let value = "alpha beta gamma delta epsilon";
+
+    for column in [Column::left("notes"), Column::left("notes").wrap()] {
+        assert_eq!(
+            cards(column, value, 20),
+            "notes: alpha beta\n       gamma delta\n       epsilon\n"
+        );
+    }
+}
+
+#[test]
+fn records_honor_truncation_and_width_caps() {
+    let value = "alpha beta gamma delta epsilon";
+
+    for (name, column, expected) in [
+        (
+            "truncating",
+            Column::left("notes").truncate(),
+            "notes: alpha beta g…\n",
+        ),
+        (
+            "truncating with a cap",
+            Column::left("notes").truncate().max_width(8),
+            "notes: alpha b…\n",
+        ),
+        (
+            "kept with a cap",
+            Column::left("notes").max_width(8),
+            "notes: alpha b…\n",
+        ),
+        (
+            "kept with a cap wider than the line",
+            Column::left("notes").max_width(20),
+            "notes: alpha beta\n       gamma de…\n",
+        ),
+        (
+            "wrapping with a cap",
+            Column::left("notes").wrap().max_width(11),
+            "notes: alpha beta\n       gamma delta\n       epsilon\n",
+        ),
+    ] {
+        assert_eq!(cards(column, value, 20), expected, "{name}");
+    }
+}
+
+#[test]
+fn records_put_the_value_below_a_header_that_leaves_no_room() {
+    let out = cards(
+        Column::left("a-very-long-header"),
+        "alpha beta gamma delta",
+        20,
+    );
+
+    assert_eq!(out, "a-very-long-header:\n  alpha beta gamma\n  delta\n");
+}
+
+#[test]
+fn records_wrap_totals_and_style_headers_and_dim_values() {
+    let table = Table::new(vec![Column::left("id"), Column::left("notes").dim()])
+        .row(["a-rather-long-identifier-here", "alpha beta gamma delta"])
+        .summary(["", "alpha beta gamma delta"]);
+    let out = table.render_with(limited(20).card_fallback(true).color(true));
+
+    let value = "\x1b[1mnotes\x1b[0m: \x1b[2malpha beta\x1b[0m\n       \x1b[2mgamma delta\x1b[0m\n";
+    assert_eq!(
+        out,
+        format!("\x1b[1mid\x1b[0m: a-rather-long-id\n    entifier-here\n{value}\n{value}")
+    );
 }
