@@ -18,7 +18,7 @@ cargo add --build encore-build --git https://github.com/zigai/encore
 
 ## Modules
 
-- `encore::cli`: Command-tree normalization (`prepare`, `assert_command_tree`), stream-separated parsing (`parse`, `parse_from`), semantic exit codes, `JsonError`, and broken-pipe-safe JSON and NDJSON writers.
+- `encore::cli`: Command-tree normalization (`prepare`, `assert_command_tree`), aligned and wrapped help, stream-separated parsing (`parse`, `parse_from`), semantic exit codes, `JsonError`, and broken-pipe-safe JSON and NDJSON writers.
 - `encore::run`: Entry point (`App`) that parses, runs a handler, reports its `Failure` as text or JSON, and handles signals, broken pipes, panics, and terminal cleanup.
 - `encore::completion`: Completion scripts for bash, zsh, and fish, through a `completion` command or a `--completion` flag. Needs the `completion` feature.
 - `encore::term`: `NO_COLOR`, `NOCOLOR`, and `TERM=dumb` detection, `TIOCGWINSZ` terminal sizing, `SIGPIPE` reset, `CursorGuard`, control character escaping, and `[y/N]` confirmation prompts.
