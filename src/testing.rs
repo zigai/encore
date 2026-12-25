@@ -90,6 +90,9 @@ pub enum Rule {
     HeadingCommands,
     /// A command group invoked bare prints its help on stdout and exits `2`.
     BareGroup,
+    /// A command below the root with arguments of its own and an optional subcommand sets
+    /// `subcommand_negates_reqs`, without which a bare call prints help.
+    OptionalSubcommand,
     /// An unknown flag is an error on stderr with exit `2`.
     UsageError,
     /// In JSON mode a usage error is a JSON envelope with the right code.
@@ -224,6 +227,10 @@ impl<F: Fn() -> Command> Contract<F> {
 
         let mut report = Report::default();
         check_command_tree(&hide_shared_doctor_args(&prepared, &[]), &mut report);
+        let raw = (self.factory)();
+        for sub in raw.get_subcommands() {
+            check_optional_subcommands(sub, raw.get_name(), &mut report);
+        }
         let has_top_level_doctor = prepared.find_subcommand("doctor").is_some();
         let host = HostPaths::detect();
 
@@ -738,6 +745,32 @@ fn hide_shared_doctor_args(command: &Command, inherited: &[&Id]) -> Command {
         });
     }
     return hidden;
+}
+
+// Takes the app's own command, as preparing it makes every subcommand required.
+fn check_optional_subcommands(command: &Command, parent: &str, report: &mut Report) {
+    let label = format!("{parent} {}", command.get_name());
+    let takes_arguments = command
+        .get_arguments()
+        .any(|arg| return !arg.is_global_set());
+
+    if command.has_subcommands()
+        && takes_arguments
+        && !command.is_subcommand_required_set()
+        && !command.is_subcommand_negates_reqs_set()
+    {
+        report.add(
+            &label,
+            Rule::OptionalSubcommand,
+            format!(
+                "bare '{label}' prints help although its subcommand is optional; set subcommand_negates_reqs(true) to run it bare, or subcommand_required(true)"
+            ),
+        );
+    }
+
+    for sub in command.get_subcommands() {
+        check_optional_subcommands(sub, &label, report);
+    }
 }
 
 fn check_command_tree(prepared: &Command, report: &mut Report) {

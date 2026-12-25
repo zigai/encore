@@ -446,6 +446,18 @@ fn reports_each_broken_rule_on_its_command() {
             "app jobs",
         ),
         (
+            "group with its own flags and an optional subcommand",
+            || {
+                return app().subcommand(
+                    command("jobs")
+                        .arg(switch("watch"))
+                        .subcommand(command("list")),
+                );
+            },
+            Rule::OptionalSubcommand,
+            "app jobs",
+        ),
+        (
             "help not the last flag",
             || {
                 return app().subcommand(
@@ -487,6 +499,7 @@ fn reports_each_broken_rule_on_its_command() {
             || {
                 return app().subcommand(
                     command("jobs")
+                        .subcommand_required(true)
                         .arg(pair_format())
                         .subcommand(command("list")),
                 );
