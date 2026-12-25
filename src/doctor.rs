@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{EXIT_ERROR, EXIT_OK, JsonEncodeError};
-use crate::table::visible_width;
 use crate::term;
+use crate::width::visible_width;
 
 /// Map of non-secret environment variables displayed in a [`Report`].
 pub type Env = BTreeMap<String, String>;

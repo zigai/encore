@@ -8,4 +8,5 @@ pub mod pager;
 pub mod table;
 pub mod term;
 pub mod version;
+mod width;
 pub mod xdg;

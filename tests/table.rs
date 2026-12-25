@@ -1,6 +1,7 @@
 //! Integration tests for `encore::table`.
 
-use encore::table::{Column, Table, TableOptions};
+use encore::table::{Column, Table, TableOptions, stdout_width};
+use unicode_width::UnicodeWidthStr;
 
 #[test]
 fn renders_thin_rule_table_with_alignment_summary_and_no_vertical_borders() {
@@ -43,7 +44,7 @@ fn renders_clean_empty_state_notice_without_header_or_rules() {
 fn truncates_only_secondary_columns_unless_no_truncate_is_set() {
     let table = Table::new(vec![
         Column::left("id"),
-        Column::left("description").secondary(true),
+        Column::left("description").truncate(),
         Column::right("size"),
     ])
     .row([
@@ -185,7 +186,7 @@ fn display_cols(text: &str) -> usize {
 fn truncated_ansi_cell_keeps_escape_integrity_and_resets_only_when_opened() {
     let table = Table::new(vec![
         Column::left("service"),
-        Column::left("description").secondary(true),
+        Column::left("description").truncate(),
     ])
     .row(["api", "\x1b[32mPrimary production web cluster\x1b[0m"]);
 
@@ -201,7 +202,7 @@ fn truncated_ansi_cell_keeps_escape_integrity_and_resets_only_when_opened() {
 
     let pre_color = Table::new(vec![
         Column::left("service"),
-        Column::left("description").secondary(true),
+        Column::left("description").truncate(),
     ])
     .row(["api", "prefix \x1b[32mgreen\x1b[0m"]);
     let cut_before_color = pre_color.render_with(TableOptions::new().max_width(Some(14)));
@@ -217,7 +218,7 @@ fn truncated_ansi_cell_keeps_escape_integrity_and_resets_only_when_opened() {
         Column::left("description").max_width(8),
     ])
     .row(["api", "\x1b[32mhi\x1b[0m world again"]);
-    let cut_after_reset = already_reset.render();
+    let cut_after_reset = already_reset.render_with(TableOptions::new().max_width(Some(80)));
     assert!(csi_terminated(&cut_after_reset));
     assert_eq!(
         cut_after_reset.matches("\x1b[0m").count(),
@@ -228,11 +229,8 @@ fn truncated_ansi_cell_keeps_escape_integrity_and_resets_only_when_opened() {
 
 #[test]
 fn wide_chars_respect_column_width_and_right_alignment() {
-    let trunc_table = Table::new(vec![
-        Column::left("id"),
-        Column::left("desc").secondary(true),
-    ])
-    .row(["a", "日本語日本語日本語日本語"]);
+    let trunc_table = Table::new(vec![Column::left("id"), Column::left("desc").truncate()])
+        .row(["a", "日本語日本語日本語日本語"]);
     let trunc_out = trunc_table.render_with(TableOptions::new().max_width(Some(12)));
     for line in trunc_out.lines() {
         assert!(
@@ -303,7 +301,7 @@ fn osc8_hyperlinks_are_zero_width_and_close_on_truncation() {
         "\x1b]8;;https://example.com/long\x1b\\clickable\x1b]8;;\x1b\\",
         "1",
     ])
-    .render();
+    .render_with(TableOptions::new().max_width(Some(80)));
 
     assert!(osc_terminated(&long_link), "broken OSC-8: {long_link:?}");
     assert_eq!(
@@ -400,12 +398,9 @@ fn closes_styles_and_links_a_cell_leaves_open() {
     }
 
     let open = "\x1b]8;;https://a\x07\x1b[31mabcdefgh";
-    let table = Table::new(vec![
-        Column::left("v").secondary(true),
-        Column::left("next"),
-    ])
-    .row([open, "n"])
-    .row(["plain", "n"]);
+    let table = Table::new(vec![Column::left("v").truncate(), Column::left("next")])
+        .row([open, "n"])
+        .row(["plain", "n"]);
 
     let full = table.render();
     assert_eq!(
@@ -422,7 +417,7 @@ fn closes_styles_and_links_a_cell_leaves_open() {
 
 #[test]
 fn measures_escaped_cells_by_their_escaped_width() {
-    let table = Table::new(vec![Column::left("v").secondary(true), Column::right("n")])
+    let table = Table::new(vec![Column::left("v").truncate(), Column::right("n")])
         .row(["a\tb\u{9b}", "1"])
         .row(["abcdefg", "2"]);
 
@@ -433,4 +428,343 @@ fn measures_escaped_cells_by_their_escaped_width() {
 
     let cut = table.render_with(TableOptions::new().max_width(Some(8)));
     assert_eq!(cut.lines().nth(2), Some(r"a\tb…  1"));
+}
+
+const UNLINK: &str = "\x1b]8;;\x1b\\";
+
+fn limited(width: usize) -> TableOptions {
+    return TableOptions::new().max_width(Some(width));
+}
+
+fn plain_width(line: &str) -> usize {
+    let mut plain = String::new();
+    let mut rest = line;
+
+    while let Some((before, sequence)) = rest.split_once('\x1b') {
+        plain.push_str(before);
+        let end = if sequence.starts_with('[') {
+            sequence.find('m').map(|end| return end + 1)
+        } else {
+            sequence.find("\x1b\\").map(|end| return end + 2)
+        };
+        rest = sequence
+            .get(end.expect("complete sequence")..)
+            .unwrap_or_default();
+    }
+    plain.push_str(rest);
+    return plain.width();
+}
+
+#[test]
+fn no_line_exceeds_a_limit_the_minimum_widths_fit() {
+    let table = Table::new(vec![
+        Column::left("id"),
+        Column::left("summary of the change").truncate(),
+        Column::right("notes about it").wrap().shrink_priority(1),
+    ])
+    .row([
+        "job-1",
+        "日本語のとても長い説明 and more",
+        "a supercalifragilisticexpialidocious word 👨‍👩‍👧 🇸🇮",
+    ])
+    .row([
+        "job-22",
+        "short",
+        "\x1b[31mred text that keeps going\x1b[0m",
+    ])
+    .summary(["total", "two jobs in the queue", "none"]);
+
+    // id 6, two gaps of 2, and two flexible columns of at least 4.
+    for limit in 18..90 {
+        for options in [limited(limit), limited(limit).full(true)] {
+            let out = table.render_with(options);
+            for line in out.lines() {
+                assert!(plain_width(line) <= limit, "{limit}: {line:?}\n{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wraps_between_words_and_reopens_styles_and_links_on_each_line() {
+    let link = "\x1b]8;;https://example.com\x1b\\";
+    let cell = format!("\x1b[31malpha beta gamma\x1b[0m {link}delta epsilonzetaeta{UNLINK}");
+    let out = Table::new(vec![Column::left("id"), Column::left("notes").wrap()])
+        .row(["a", cell.as_str()])
+        .row(["b", "one  two"])
+        .render_with(limited(14));
+
+    let expected = [
+        "id  notes".to_owned(),
+        "─".repeat(14),
+        "a   \x1b[31malpha beta\x1b[0m".to_owned(),
+        "    \x1b[31mgamma\x1b[0m".to_owned(),
+        format!("    {link}delta{UNLINK}"),
+        format!("    {link}epsilonzet{UNLINK}"),
+        format!("    {link}aeta{UNLINK}"),
+        "b   one  two".to_owned(),
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn full_wraps_truncating_and_plain_columns_instead_of_cutting() {
+    let out = Table::new(vec![
+        Column::left("name"),
+        Column::right("description").truncate().max_width(5),
+    ])
+    .row(["alpha beta", "one two"])
+    .render_with(limited(12).full(true));
+
+    let expected = [
+        "name   descr",
+        "       iptio",
+        "           n",
+        "────────────",
+        "alpha    one",
+        "beta     two",
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn higher_priority_columns_give_up_width_first() {
+    let table = Table::new(vec![
+        Column::left("name").truncate(),
+        Column::left("desc").truncate().shrink_priority(1),
+    ])
+    .row(["abcdefghijklmn", "klmnopqrst"]);
+
+    for (limit, row) in [(22, "abcdefghijklmn  klmno…"), (14, "abcdefg…  klm…")] {
+        let out = table.render_with(limited(limit));
+        assert_eq!(out.lines().nth(2), Some(row), "{out}");
+    }
+}
+
+#[test]
+fn shrinking_stops_at_each_column_minimum() {
+    let out = Table::new(vec![
+        Column::left("a").truncate().min_width(8),
+        Column::left("b").wrap().min_width(6),
+    ])
+    .row(["abcdefghij", "one two three"])
+    .render_with(limited(10));
+
+    let expected = [
+        "a         b",
+        "────────────────",
+        "abcdefg…  one",
+        "          two",
+        "          three",
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn falls_back_to_records_only_when_the_minimum_widths_do_not_fit() {
+    let table = Table::new(vec![
+        Column::left("id"),
+        Column::left("path").truncate(),
+        Column::left("notes").wrap(),
+    ])
+    .row(["svc-alpha", "/var/log/a.log", "healthy"])
+    .row(["svc-beta", "/var/log/b.log"])
+    .summary(["TOTAL", "", "2"]);
+
+    assert_eq!(
+        table.render_with(limited(20).card_fallback(true)),
+        "id: svc-alpha\npath: /var/log/a.log\nnotes: healthy\n\n\
+         id: svc-beta\npath: /var/log/b.log\nnotes:\n\n\
+         id: TOTAL\nnotes: 2\n"
+    );
+
+    for options in [
+        limited(21).card_fallback(true),
+        limited(20),
+        limited(20).card_fallback(true).no_truncate(true),
+    ] {
+        let out = table.render_with(options);
+        assert!(out.contains('─') && !out.contains("id:"), "{out}");
+    }
+}
+
+#[test]
+fn truncation_keeps_characters_and_emoji_sequences_whole() {
+    let table = |cell: &str| {
+        return Table::new(vec![Column::left("v").truncate().min_width(1)]).row([cell]);
+    };
+
+    for (name, cell, limit, expected) in [
+        ("joined emoji dropped", "ab👨‍👩‍👧cd", 4, "ab…"),
+        ("joined emoji kept", "ab👨‍👩‍👧cd", 5, "ab👨‍👩‍👧…"),
+        ("flags", "🇸🇮🇫🇷🇩🇪", 4, "🇸🇮…"),
+        ("skin tone", "👋🏽👋🏽👋🏽", 4, "👋🏽…"),
+        (
+            "keycap",
+            "1\u{fe0f}\u{20e3}2\u{fe0f}\u{20e3}3",
+            4,
+            "1\u{fe0f}\u{20e3}…",
+        ),
+        (
+            "variation selector",
+            "❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}",
+            4,
+            "❤\u{fe0f}…",
+        ),
+        ("combining accent", "cafe\u{301}teria", 5, "cafe\u{301}…"),
+        ("spacing vowel sign", "काकाका", 4, "का…"),
+        (
+            "style before an accent",
+            "cafe\x1b[31m\u{301}teria",
+            5,
+            "cafe\x1b[31m\u{301}…\x1b[0m",
+        ),
+    ] {
+        let out = table(cell).render_with(limited(limit));
+        assert_eq!(out.lines().nth(2), Some(expected), "{name}");
+    }
+}
+
+#[test]
+fn wrapping_keeps_emoji_sequences_and_marks_whole() {
+    for (cell, limit, expected) in [
+        ("🇸🇮🇫🇷🇩🇪", 5, vec!["🇸🇮🇫🇷", "🇩🇪"]),
+        ("cafe\u{301}", 3, vec!["caf", "e\u{301}"]),
+        ("👨‍👩‍👧👨‍👩‍👧", 3, vec!["👨‍👩‍👧", "👨‍👩‍👧"]),
+    ] {
+        let out = Table::new(vec![Column::left("v").wrap().min_width(1)])
+            .row([cell])
+            .render_with(limited(limit));
+        assert_eq!(out.lines().skip(2).collect::<Vec<_>>(), expected, "{out}");
+    }
+}
+
+#[test]
+fn emoji_sequences_take_two_columns_when_aligning() {
+    let out = Table::new(vec![Column::left("v"), Column::right("n")])
+        .row(["👨‍👩‍👧", "1"])
+        .row(["👋🏽", "2"])
+        .row(["ab", "3"])
+        .render();
+
+    let expected = ["v   n", "─────", "👨‍👩‍👧  1", "👋🏽  2", "ab  3"];
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn nothing_is_cut_or_wrapped_without_a_width_limit() {
+    let long = "a long value that would not fit in a narrow column";
+    let table = Table::new(vec![
+        Column::left("a").truncate(),
+        Column::left("b").wrap(),
+        Column::left("c").max_width(5),
+    ])
+    .row([long, long, long]);
+    let row = format!("{long}  {long}  {long}");
+
+    for options in [
+        TableOptions::new(),
+        TableOptions::new().full(true).card_fallback(true),
+        limited(10).no_truncate(true).card_fallback(true),
+    ] {
+        let out = table.render_with(options);
+        assert_eq!(out.lines().nth(2), Some(row.as_str()), "{out}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+    }
+}
+
+#[test]
+fn escaped_text_stays_escaped_when_wrapped_listed_or_empty() {
+    let table = Table::new(vec![Column::left("v\x1b").wrap()]).row(["one\ntwo\x1b[2J three"]);
+
+    let wrapped = table.render_with(limited(6));
+    let expected = [r"v\x1b", "──────", r"one\nt", r"wo\x1b", "[2J", "three"];
+    assert_eq!(wrapped.lines().collect::<Vec<_>>(), expected);
+
+    assert_eq!(
+        table.render_with(limited(3).card_fallback(true)),
+        "v\\x1b: one\\ntwo\\x1b[2J three\n"
+    );
+
+    let empty = Table::new(vec![Column::left("na\x1b[2Jme")]).empty_message("no\x1b[2J");
+    assert_eq!(empty.render(), "no\\x1b[2J\n");
+    assert_eq!(
+        empty.show_header_when_empty(true).render(),
+        format!("na\\x1b[2Jme\n{}\n", "─".repeat(11))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stdout_width_is_the_terminal_width_and_unset_when_piped() {
+    use std::env;
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    const PROBE: &str = "ENCORE_TEST_PRINT_WIDTH";
+
+    if env::var_os(PROBE).is_some() {
+        writeln!(io::stderr(), "width={:?}", stdout_width()).expect("write width");
+        return;
+    }
+
+    let report = |stdout: Stdio| {
+        let child = Command::new(env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "stdout_width_is_the_terminal_width_and_unset_when_piped",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("COLUMNS", "33")
+            .env("LINES", "10")
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn probe");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || return tx.send(child.wait_with_output()));
+        let output = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("probe finishes")
+            .expect("probe output");
+        return String::from_utf8(output.stderr).expect("utf-8");
+    };
+
+    let mut size = libc::winsize {
+        ws_row: 10,
+        ws_col: 57,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut controller, mut terminal) = (0, 0);
+    // SAFETY: both descriptors and `size` are valid for the call, and the name and
+    // termios arguments may be null.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut controller,
+            &raw mut terminal,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::from_mut(&mut size),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+    // SAFETY: `openpty` succeeded, so both are open descriptors owned by nothing else.
+    let (controller, terminal) = unsafe {
+        (
+            OwnedFd::from_raw_fd(controller),
+            File::from_raw_fd(terminal),
+        )
+    };
+
+    assert!(report(terminal.into()).contains("width=Some(57)"));
+    assert!(report(Stdio::piped()).contains("width=None"));
+    drop(controller);
 }
