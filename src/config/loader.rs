@@ -18,6 +18,7 @@ use super::error::{ConfigError, Problem};
 use super::flags::{self, ConfigArgs, Flag};
 use super::origin::{Layer, Origin};
 use super::path::{self, KeyPath, Segment};
+use super::render;
 use super::schema::{self, Kind, Node};
 use super::sources::{self, Provided, ReadError, Source};
 use crate::term;
@@ -53,7 +54,7 @@ pub struct Key {
 /// One effective value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Setting {
-    /// The dotted key.
+    /// The dotted key, with parts quoted as TOML quotes them where needed.
     pub key: String,
     /// The value, with every secret in it replaced by `[redacted]`. An unset secret
     /// stays `null` or empty.
@@ -95,9 +96,15 @@ pub struct Config<T> {
     settings: Vec<Setting>,
     unknown: Vec<UnknownKey>,
     files: Vec<ConfigFile>,
+    // The value with its secrets redacted.
+    redacted: Json,
 }
 
 impl<T> Config<T> {
+    pub(super) const fn redacted(&self) -> &Json {
+        return &self.redacted;
+    }
+
     /// Returns the configuration.
     #[must_use]
     pub const fn value(&self) -> &T {
@@ -608,13 +615,7 @@ where
             .map_err(ConfigError::new)?;
         sources.push(env);
 
-        let mut flags = Source::new(Layer::Flag);
-
-        for flag in &self.flags {
-            sources::insert(&mut flags.data, &flag.at, flag.value.clone());
-            flags.names.insert(flag.at.clone(), flag.name.clone());
-        }
-        sources.push(flags);
+        sources.push(self.flag_source());
 
         let mut config = self.resolve(sources)?;
         config.files = read;
@@ -681,7 +682,7 @@ where
         };
     }
 
-    fn holds_secret(&self, at: &[Segment]) -> bool {
+    pub(super) fn holds_secret(&self, at: &[Segment]) -> bool {
         return self.secrets.iter().any(|pattern| {
             let shared = pattern.len().min(at.len());
             return pattern
@@ -690,7 +691,7 @@ where
         });
     }
 
-    fn keys_of(&self, schema: &Node) -> Vec<Key> {
+    pub(super) fn keys_of(&self, schema: &Node) -> Vec<Key> {
         let mut names = Vec::new();
         schema.keys("", &mut names);
         return names
@@ -708,6 +709,49 @@ where
                 };
             })
             .collect();
+    }
+
+    pub(super) fn app(&self) -> &str {
+        return &self.app;
+    }
+
+    pub(super) fn prefix(&self) -> &str {
+        return &self.prefix;
+    }
+
+    pub(super) const fn own_names(&self) -> &BTreeMap<String, String> {
+        return &self.own_names;
+    }
+
+    pub(super) fn schema(&self) -> Result<Node, ConfigError> {
+        return Ok(schema::build::<T>(&self.default_value()?));
+    }
+
+    pub(super) fn flag_source(&self) -> Source {
+        let mut source = Source::new(Layer::Flag);
+        for flag in &self.flags {
+            sources::insert(&mut source.data, &flag.at, flag.value.clone());
+            source.names.insert(flag.at.clone(), flag.name.clone());
+        }
+        return source;
+    }
+
+    // Whether `value`, found at `at`, sets any secret.
+    pub(super) fn holds_secret_value(&self, value: &Value, at: &[Segment]) -> bool {
+        let secret = self
+            .secrets
+            .iter()
+            .any(|pattern| return path::covers(pattern, at));
+        return match value {
+            Value::Dict(_, dict) => dict.iter().any(|(name, value)| {
+                return self.holds_secret_value(value, &path::key(at, name));
+            }),
+            Value::Array(_, list) if !secret => list.iter().enumerate().any(|(index, value)| {
+                return self.holds_secret_value(value, &path::child(at, Segment::Index(index)));
+            }),
+            Value::String(_, text) => secret && !text.is_empty(),
+            _ => secret,
+        };
     }
 
     fn resolve(&self, sources: Vec<Source>) -> Result<Config<T>, ConfigError> {
@@ -761,8 +805,11 @@ where
         let mut settings = Vec::new();
         self.settings_of(&merged, &merged.schema, &effective, &[], &mut settings);
         let unknown = self.unknown_of(&merged, &effective, &ignored);
+        let mut redacted = effective;
+        self.redact(&mut redacted, &[]);
 
         return Ok(Config {
+            redacted,
             value,
             settings,
             unknown,
@@ -915,8 +962,15 @@ where
 
         let mut value = value.clone();
         self.redact(&mut value, at);
+        let key: Vec<String> = at
+            .iter()
+            .map(|segment| match segment {
+                Segment::Key(name) => return render::quoted_key(name),
+                Segment::Index(index) => return index.to_string(),
+            })
+            .collect();
         out.push(Setting {
-            key: path::dotted(at),
+            key: key.join("."),
             value,
             origin: merged.origin(at),
             secret: self.holds_secret(at),
@@ -1008,7 +1062,7 @@ const fn describe(kind: Kind) -> &'static str {
 }
 
 // The known key closest to `at`, when it is close enough to be a typo.
-fn suggest(keys: &[Key], at: &[Segment]) -> Option<String> {
+pub(super) fn suggest(keys: &[Key], at: &[Segment]) -> Option<String> {
     let typed: Vec<&str> = at
         .iter()
         .map(|segment| {

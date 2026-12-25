@@ -79,6 +79,8 @@ enum Task {
     LogWrite,
     #[command(about = "Show settings from every layer")]
     Layered(config::Args),
+    #[command(about = "Show and change the configuration")]
+    Config(config::ConfigCommand),
 }
 
 #[derive(Debug, clap::Args)]
@@ -177,7 +179,12 @@ pub(super) fn run() -> ExitCode {
     };
     let command = Cli::command()
         .subcommand(clap::Command::new("plugin").about("Added at runtime"))
-        .mut_subcommand("layered", |_| return config::command())
+        .mut_subcommand("layered", |derived| {
+            return config::command().display_order(derived.get_display_order());
+        })
+        .mut_subcommand("config", |derived| {
+            return config::config_command().display_order(derived.get_display_order());
+        })
         .mut_subcommand("doctor", |_| return diagnostics.command());
 
     return App::command(command)
@@ -202,6 +209,10 @@ fn execute_matches(matches: &ArgMatches, ctx: &Context) -> Result<(), AppError> 
         return config::run_matches(flags)
             .map_err(|failure| return AppError::Failure(Box::new(failure)));
     }
+    if let Some(("config", flags)) = matches.subcommand() {
+        return config::configure_matches(flags, ctx)
+            .map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
     return execute(&Cli::from_arg_matches(matches)?, ctx);
 }
 
@@ -213,6 +224,10 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
     }
     if let Task::Layered(args) = &cli.command {
         return config::run(args).map_err(|failure| return AppError::Failure(Box::new(failure)));
+    }
+    if let Task::Config(args) = &cli.command {
+        return config::configure(args, ctx)
+            .map_err(|failure| return AppError::Failure(Box::new(failure)));
     }
     doctor::load_config().map_err(AppError::Other)?;
 
@@ -261,7 +276,7 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         Task::Foreign { graceful } => foreign(ctx, *graceful)?,
         Task::Background => background()?,
         Task::Children(args) => signals::run(ctx, args)?,
-        Task::Doctor(_) | Task::Layered(_) => {}
+        Task::Doctor(_) | Task::Layered(_) | Task::Config(_) => {}
         Task::Logs(args) => logs::show(args, ctx)
             .map_err(Box::new)
             .map_err(AppError::Failure)?,

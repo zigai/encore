@@ -1,12 +1,13 @@
-//! `testbed layered`: a command whose settings come from every layer.
+//! `testbed layered`, a command whose settings come from every layer, and
+//! `testbed config`, which shows and changes them.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use clap::{Arg, ArgMatches, Command, FromArgMatches};
-use encore::config::{ConfigArgs, Loader};
+use encore::config::{CommandArgs, ConfigArgs, Loader};
 use encore::doctor::{self, Doctor, Paths};
-use encore::run::Failure;
+use encore::run::{Context, Failure};
 use encore::version::VersionInfo;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,42 @@ struct Settings {
     token: String,
     telemetry: bool,
     server: BTreeMap<String, String>,
+    name: String,
+    note: Option<String>,
+    retries: Option<u32>,
+    ratio: f64,
+    tags: Vec<String>,
+    limits: Limits,
+    rules: Vec<Rule>,
+    workers: Workers,
+}
+
+// A number, or a word such as `auto`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Workers {
+    Count(u32),
+    Named(String),
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        return Self::Count(1);
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Limits {
+    depth: u8,
+    label: String,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Rule {
+    name: String,
+    weight: u32,
 }
 
 #[derive(Debug, clap::Args)]
@@ -27,6 +64,16 @@ pub(super) struct Args {
     overrides: Overrides,
     #[arg(long, help = "Run the config checks instead")]
     health: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct ConfigCommand {
+    #[command(flatten)]
+    files: ConfigArgs,
+    #[command(flatten)]
+    overrides: Overrides,
+    #[command(flatten)]
+    command: CommandArgs,
 }
 
 #[derive(Debug, clap::Args, Serialize)]
@@ -77,6 +124,31 @@ pub(super) fn run_matches(matches: &ArgMatches) -> Result<(), Failure> {
         &[("port", "port"), ("telemetry", "telemetry")],
     );
     return show(&loader);
+}
+
+pub(super) fn configure(args: &ConfigCommand, context: &Context) -> Result<(), Failure> {
+    return loader()
+        .args(&args.files)
+        .flags(&args.overrides)
+        .run(&args.command, context);
+}
+
+/// `config` built at runtime.
+pub(super) fn config_command() -> Command {
+    return loader().augment(
+        loader()
+            .command()
+            .arg(Arg::new("port").long("port").help("Port to listen on")),
+    );
+}
+
+pub(super) fn configure_matches(matches: &ArgMatches, context: &Context) -> Result<(), Failure> {
+    let args = ConfigArgs::from_arg_matches(matches)
+        .map_err(|error| return Failure::usage(error.to_string()))?;
+    return loader()
+        .args(&args)
+        .matches(&config_command(), matches, &[("port", "port")])
+        .run_matches(matches, context);
 }
 
 fn show(loader: &Loader<Settings>) -> Result<(), Failure> {
