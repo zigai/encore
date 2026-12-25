@@ -24,7 +24,7 @@ cargo add --build encore-build --git https://github.com/zigai/encore
 - `encore::term`: `NO_COLOR`, `NOCOLOR`, and `TERM=dumb` detection, `TIOCGWINSZ` terminal sizing, `SIGPIPE` reset, `CursorGuard`, control character escaping, and `[y/N]` confirmation prompts.
 - `encore::pager`: TTY-aware and height-aware paging honoring `$PAGER` as-is (falling back to `less -FIRX` only when unset), with Unix foreground process-group handoff and silent `EPIPE` handling.
 - `encore::table`: Thin-rule console tables with a single `─` header separator, optional summary row, right-aligned numeric columns, empty-state notices, truncating or wrapping columns with a shrink order, a narrow-terminal fallback, and escaped control characters in cells.
-- `encore::config`: Settings from TOML files, environment variables, and flags, with the origin of each value and hidden secrets. Needs the `config` feature.
+- `encore::config`: Settings from TOML files, environment variables, and flags, with the origin of each value and hidden secrets, and a `config` command to show and change them. Needs the `config` feature.
 - `encore::doctor`: A `doctor` command that runs registered checks and repairs, with built-in checks for binaries, directories, sockets and config files, and text or JSON reports.
 - `encore::version`: `VersionInfo` and `version_info!()` for `--version` as text or JSON.
 - `encore::xdg`: Config, data, cache, state, and runtime directories, with the source of each path.
