@@ -43,8 +43,16 @@ pub(super) fn parent_of(path: &Path) -> &Path {
     };
 }
 
-// The rotated backups `<path>.1` to `<path>.N` that exist, newest first.
-pub(super) fn backups(path: &Path) -> io::Result<Vec<PathBuf>> {
+// The name of the backup `<path>.<number>`.
+pub(super) fn backup(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{number}"));
+    return PathBuf::from(name);
+}
+
+// The rotated backups `<path>.1` to `<path>.N` that exist, newest first, with their
+// numbers.
+pub(super) fn backups(path: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
     let Some(name) = path.file_name() else {
         return Ok(Vec::new());
     };
@@ -56,7 +64,9 @@ pub(super) fn backups(path: &Path) -> io::Result<Vec<PathBuf>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
+
     let mut numbered = Vec::new();
+
     for entry in entries {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -72,8 +82,9 @@ pub(super) fn backups(path: &Path) -> io::Result<Vec<PathBuf>> {
             numbered.push((number, path.with_file_name(&file_name)));
         }
     }
+
     numbered.sort_unstable();
-    return Ok(numbered.into_iter().map(|(_, path)| return path).collect());
+    return Ok(numbered);
 }
 
 fn not_regular() -> io::Error {

@@ -10,7 +10,7 @@ use jiff::Timestamp;
 
 use super::Error;
 use super::fs::{file_id, path_id};
-use super::history::{Opened, Snapshot, Stamp};
+use super::history::{Opened, Snapshot, Stamp, locate, stamp};
 use super::lines::{Line, LineReader, Next};
 use super::output::Output;
 use super::record::Record;
@@ -30,8 +30,9 @@ pub(super) struct Selection {
 struct Tracked<'log> {
     log: &'log LogFile,
     reader: Option<LineReader>,
-    // Backups that were read, or that existed when following began without history.
-    known: Vec<Stamp>,
+    // The newest backup that was read, or that existed when following began without
+    // history.
+    known: Option<Stamp>,
 }
 
 // The history of one log, oldest file first.
@@ -50,6 +51,7 @@ pub(super) fn show(
     output: &mut Output<'_>,
 ) -> Result<(), Error> {
     let mut tracked = Vec::new();
+
     if selection.lines == Some(0) {
         if !selection.watch {
             return Ok(());
@@ -69,6 +71,7 @@ pub(super) fn show(
         for log in &mut tracked {
             poll(log, selection, output)?;
         }
+
         output.flush()?;
         if !output.stopped() {
             thread::sleep(POLL);
@@ -86,8 +89,8 @@ fn read_error(path: &Path, source: io::Error) -> Error {
 }
 
 fn at_end(log: &LogFile) -> io::Result<Tracked<'_>> {
-    let mut snapshot = Snapshot::take(log.path())?;
-    let known = snapshot.stamps();
+    let mut snapshot = Snapshot::take(log.path(), |_| return false)?;
+    let known = snapshot.newest_stamp();
     let reader = match snapshot.active.take() {
         Some(mut active) => {
             active.reader.skip_to_end()?;
@@ -106,10 +109,11 @@ fn history<'log>(
 ) -> Result<Vec<Tracked<'log>>, Error> {
     let mut tracked = Vec::new();
     let mut streams = Vec::new();
+
     for log in files {
-        let mut snapshot =
-            Snapshot::take(log.path()).map_err(|err| return read_error(log.path(), err))?;
-        let known = snapshot.stamps();
+        let mut snapshot = Snapshot::take(log.path(), |_| return false)
+            .map_err(|err| return read_error(log.path(), err))?;
+        let known = snapshot.newest_stamp();
         let mut files: VecDeque<Opened> = snapshot.backups.drain(..).collect();
         let active = snapshot.active.is_some();
         files.extend(snapshot.active);
@@ -133,6 +137,7 @@ fn history<'log>(
 
     // With a line count the newest records wait here, each with its place in time.
     let mut newest: VecDeque<(Option<Timestamp>, Record)> = VecDeque::new();
+
     while !output.stopped() {
         let next = streams
             .iter_mut()
@@ -144,6 +149,7 @@ fn history<'log>(
         let Some(record) = stream.head.take() else {
             break;
         };
+
         match selection.lines {
             Some(limit) => {
                 if newest.len() == limit {
@@ -156,11 +162,16 @@ fn history<'log>(
         stream.advance(selection, output)?;
     }
 
+    // What was read so far is not the newest, so an interrupted run prints none of it.
+    if output.stopped() {
+        return Ok(tracked);
+    }
     if files.len() > 1 {
         newest
             .make_contiguous()
             .sort_by_key(|(time, _)| return *time);
     }
+
     if !selection.watch && !output.renderer.relative {
         output.renderer.time_only = selection.lines.is_some()
             && output
@@ -181,6 +192,7 @@ fn history<'log>(
                 .map(|opened| return opened.reader);
         }
     }
+
     return Ok(tracked);
 }
 
@@ -239,6 +251,7 @@ fn parse(
     output: &mut Output<'_>,
 ) -> Option<Record> {
     let origin = path.to_string_lossy();
+
     let Line::Text(mut bytes) = line else {
         output.warn_oversized(&origin, number);
         return None;
@@ -307,6 +320,7 @@ fn drain_finished(
     output: &mut Output<'_>,
 ) -> Result<(), Error> {
     drain(reader, log, selection, output)?;
+
     if let Some(line) = reader.finish() {
         emit(line, reader.number(), log, selection, output)?;
     }
@@ -326,6 +340,7 @@ fn poll(
         None => None,
     };
     let named = path_id(log.path()).map_err(failed)?;
+
     if let Some(reader) = &mut tracked.reader {
         // While the path is missing, the writer may still add to the file it holds.
         if named.is_none() || named == held {
@@ -333,7 +348,12 @@ fn poll(
         }
     }
 
-    let snapshot = Snapshot::take(log.path()).map_err(failed)?;
+    let known = tracked.known;
+    // Files that came and went between two polls are now backups not read before.
+    let snapshot = Snapshot::take(log.path(), |file| {
+        return Some(file.id) == held || Some(file.stamp) == known;
+    })
+    .map_err(failed)?;
     let replaced = snapshot
         .active
         .as_ref()
@@ -344,15 +364,20 @@ fn poll(
 
     if let Some(mut reader) = tracked.reader.take() {
         drain_finished(&mut reader, log, selection, output)?;
-    }
-    // Files that came and went between two polls are now backups not seen before.
-    let stamps = snapshot.stamps();
-    for mut backup in snapshot.backups {
-        if Some(backup.id) != held && !tracked.known.contains(&backup.stamp) {
-            drain_finished(&mut backup.reader, log, selection, output)?;
+        // A removed file can mark no place among the backups.
+        let finished = stamp(reader.file()).map_err(failed)?;
+
+        if locate(log.path(), finished.id, 0)
+            .map_err(failed)?
+            .is_some()
+        {
+            tracked.known = Some(finished);
         }
     }
-    tracked.known = stamps;
+    tracked.known = snapshot.newest_stamp().or(tracked.known);
+    for mut backup in snapshot.backups {
+        drain_finished(&mut backup.reader, log, selection, output)?;
+    }
 
     if let Some(mut active) = snapshot.active {
         drain(&mut active.reader, log, selection, output)?;

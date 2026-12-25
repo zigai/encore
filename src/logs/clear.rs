@@ -34,7 +34,9 @@ pub(super) fn clear(files: &[&LogFile]) -> Result<Vec<PathBuf>, Error> {
             cleared.push(path.to_path_buf());
         }
 
-        for backup in backups(path).map_err(|err| return failed("list backups of", path, err))? {
+        for (_, backup) in
+            backups(path).map_err(|err| return failed("list backups of", path, err))?
+        {
             if directory
                 .remove(&backup)
                 .map_err(|err| return failed("remove", &backup, err))?
@@ -43,5 +45,6 @@ pub(super) fn clear(files: &[&LogFile]) -> Result<Vec<PathBuf>, Error> {
             }
         }
     }
+
     return Ok(cleared);
 }

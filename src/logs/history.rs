@@ -1,18 +1,21 @@
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::fs::{Access, FileId, backups, file_id, open_regular, path_id};
+use super::fs::{Access, FileId, backup, backups, file_id, open_regular, path_id};
 use super::lines::LineReader;
 
-// Rounds spent waiting for a rotation to settle before taking what was seen.
-const ATTEMPTS: usize = 8;
+// Tries to find the next older file while rotations move it.
+const ATTEMPTS: usize = 64;
+// Names probed before the directory is listed.
+const NEARBY: u32 = 3;
 
 // Identifies a rotated backup. A new file may get the inode of a removed one, so the
 // size and modification time count as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stamp {
-    id: FileId,
+    pub(super) id: FileId,
     length: u64,
     modified: Option<SystemTime>,
 }
@@ -32,72 +35,129 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn take(path: &Path) -> io::Result<Self> {
-        let mut attempt = 1;
-        loop {
-            let active = open(path)?;
-            let mut older: Vec<Opened> = Vec::new();
-            for backup in backups(path)? {
-                let Some(opened) = open(&backup)? else {
-                    continue;
-                };
-                let seen = active.iter().chain(&older);
-                if seen.into_iter().all(|seen| return seen.id != opened.id) {
-                    older.push(opened);
+    // Opens the active file and then each older one, until `read_before` or the end.
+    // A directory listing cannot give their order while a writer rotates, so every
+    // file is found from the one after it.
+    pub(super) fn take(path: &Path, read_before: impl Fn(&Opened) -> bool) -> io::Result<Self> {
+        let active = open(path)?;
+        let mut older: Vec<Opened> = Vec::new();
+        let mut number = 0;
+        let first = match &active {
+            Some(_) => None,
+            None => match backups(path)?.first() {
+                Some((found, name)) => {
+                    number = *found;
+                    open(name)?
                 }
-            }
+                None => None,
+            },
+        };
+        let mut next = first;
 
-            if attempt == ATTEMPTS || is_current(path, active.as_ref(), &older)? {
-                older.reverse();
-                return Ok(Self {
-                    active,
-                    backups: older,
-                });
+        loop {
+            if let Some(file) = next.take() {
+                if read_before(&file) {
+                    break;
+                }
+                older.push(file);
             }
-            attempt += 1;
+            let Some(newer) = older.last().or(active.as_ref()) else {
+                break;
+            };
+            let Some((file, found)) = predecessor(path, newer.id, number)? else {
+                break;
+            };
+            number = found;
+            next = Some(file);
+        }
+
+        older.reverse();
+        return Ok(Self {
+            active,
+            backups: older,
+        });
+    }
+
+    pub(super) fn newest_stamp(&self) -> Option<Stamp> {
+        return self.backups.last().map(|backup| return backup.stamp);
+    }
+}
+
+// The file rotated just before the one that is `newer`, last seen as backup `hint`
+// or as the active file when `hint` is 0, with its number.
+fn predecessor(path: &Path, newer: FileId, hint: u32) -> io::Result<Option<(Opened, u32)>> {
+    for _ in 0..ATTEMPTS {
+        let Some(number) = locate(path, newer, hint)? else {
+            continue;
+        };
+        let older = open_after(path, number)?;
+
+        // A rotation between the two steps moves `newer`, and may have put it or a
+        // newer file where the older one was looked for.
+        if path_id(&name_of(path, number))? != Some(newer) {
+            continue;
+        }
+        return Ok(older.filter(|(file, _)| return file.id != newer));
+    }
+    return Ok(None);
+}
+
+fn name_of(path: &Path, number: u32) -> PathBuf {
+    if number == 0 {
+        return path.to_path_buf();
+    }
+    return backup(path, number);
+}
+
+// The number of the file `id`, which rotation can only raise from `hint`.
+pub(super) fn locate(path: &Path, id: FileId, hint: u32) -> io::Result<Option<u32>> {
+    for number in hint..=hint.saturating_add(NEARBY) {
+        if path_id(&name_of(path, number))? == Some(id) {
+            return Ok(Some(number));
+        }
+    }
+    for (number, name) in backups(path)? {
+        if number > hint && path_id(&name)? == Some(id) {
+            return Ok(Some(number));
+        }
+    }
+    return Ok(None);
+}
+
+// The first backup with a number above `number`.
+fn open_after(path: &Path, number: u32) -> io::Result<Option<(Opened, u32)>> {
+    for found in (1..=NEARBY).filter_map(|step| return number.checked_add(step)) {
+        if let Some(file) = open(&backup(path, found))? {
+            return Ok(Some((file, found)));
         }
     }
 
-    pub(super) fn stamps(&self) -> Vec<Stamp> {
-        return self
-            .backups
-            .iter()
-            .map(|backup| return backup.stamp)
-            .collect();
+    for (found, name) in backups(path)? {
+        if found > number {
+            return Ok(open(&name)?.map(|file| return (file, found)));
+        }
     }
+    return Ok(None);
+}
+
+pub(super) fn stamp(file: &File) -> io::Result<Stamp> {
+    let metadata = file.metadata()?;
+    return Ok(Stamp {
+        id: file_id(&metadata),
+        length: metadata.len(),
+        modified: metadata.modified().ok(),
+    });
 }
 
 fn open(path: &Path) -> io::Result<Option<Opened>> {
     let Some(file) = open_regular(path, Access::Read)? else {
         return Ok(None);
     };
-    let metadata = file.metadata()?;
-    let id = file_id(&metadata);
+    let stamp = stamp(&file)?;
     return Ok(Some(Opened {
         path: path.to_path_buf(),
         reader: LineReader::new(file),
-        id,
-        stamp: Stamp {
-            id,
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-        },
+        id: stamp.id,
+        stamp,
     }));
-}
-
-// Whether every file that exists now is among those opened.
-fn is_current(path: &Path, active: Option<&Opened>, older: &[Opened]) -> io::Result<bool> {
-    if path_id(path)? != active.map(|active| return active.id) {
-        return Ok(false);
-    }
-    for backup in backups(path)? {
-        let Some(id) = path_id(&backup)? else {
-            return Ok(false);
-        };
-        let held = active.into_iter().chain(older);
-        if held.into_iter().all(|held| return held.id != id) {
-            return Ok(false);
-        }
-    }
-    return Ok(true);
 }
