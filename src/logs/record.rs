@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::str;
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
@@ -12,16 +13,90 @@ const LEVEL_KEYS: [&str; 3] = ["level", "lvl", "severity"];
 const COMPONENT_KEYS: [&str; 2] = ["component", "subsystem"];
 const MESSAGE_KEYS: [&str; 3] = ["message", "msg", "event"];
 
+/// One record that the [parser](super::Source::parser) of an application read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRecord {
+    time: Option<SystemTime>,
+    level: Option<Level>,
+    component: Option<String>,
+    message: String,
+    fields: BTreeMap<String, Value>,
+}
+
+impl LogRecord {
+    /// Creates a record without time, level, component or fields.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        return Self {
+            time: None,
+            level: None,
+            component: None,
+            message: message.into(),
+            fields: BTreeMap::new(),
+        };
+    }
+
+    /// Sets when it was logged. Time filters leave out a record without a time.
+    #[must_use]
+    pub fn time(mut self, time: SystemTime) -> Self {
+        self.time = Some(time);
+        return self;
+    }
+
+    /// Sets the severity. `--level` leaves out a record without one.
+    #[must_use]
+    pub fn level(mut self, level: Level) -> Self {
+        self.level = Some(level);
+        return self;
+    }
+
+    /// Names the component that logged it.
+    #[must_use]
+    pub fn component(mut self, name: impl Into<String>) -> Self {
+        self.component = Some(name.into());
+        return self;
+    }
+
+    /// Adds a structured field, replacing one of the same key.
+    #[must_use]
+    pub fn field(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.fields.insert(key.into(), value.into());
+        return self;
+    }
+}
+
+/// What the [parser](super::Source::parser) of an application found in one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedLine {
+    /// The line starts a record.
+    Record(LogRecord),
+    /// The line belongs to the record before it.
+    Continuation,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Origin {
+    // A stored JSON object.
+    Json,
+    // Text shown as it is.
+    #[default]
+    Plain,
+    // Read by the application's parser.
+    Parsed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Record {
-    // The stored line of a JSON record, or the text of a plain one.
+    // The line that starts the record.
     pub(super) raw: String,
     pub(super) time: Option<Timestamp>,
     pub(super) level: Option<Level>,
     pub(super) component: Option<String>,
     pub(super) message: String,
     pub(super) fields: BTreeMap<String, Value>,
-    pub(super) structured: bool,
+    pub(super) origin: Origin,
+    // The further lines of a parsed record.
+    pub(super) continuation: Vec<String>,
 }
 
 impl Record {
@@ -30,6 +105,21 @@ impl Record {
             raw: text.to_owned(),
             message: text.to_owned(),
             ..Self::default()
+        };
+    }
+
+    pub(super) fn parsed(line: &str, record: LogRecord) -> Self {
+        return Self {
+            raw: line.to_owned(),
+            time: record
+                .time
+                .and_then(|time| return Timestamp::try_from(time).ok()),
+            level: record.level,
+            component: record.component,
+            message: record.message,
+            fields: record.fields,
+            origin: Origin::Parsed,
+            continuation: Vec::new(),
         };
     }
 
@@ -58,7 +148,8 @@ impl Record {
             component,
             message: message.unwrap_or_default(),
             fields: fields.into_iter().collect(),
-            structured: true,
+            origin: Origin::Json,
+            continuation: Vec::new(),
         });
     }
 }

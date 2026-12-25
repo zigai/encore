@@ -22,7 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Command, Parser, Subcommand};
 use encore::cli::{ParseOutcome, parse_from};
-use encore::logs::{self, Console, Error, Layout, LogFile, Source, Spec};
+use encore::logs::{
+    self, Console, Error, Layout, Level, LogFile, LogRecord, ParsedLine, Source, Spec,
+};
 use encore::run::App;
 use pty::{Reaped, scenario, scenario_command};
 use tempfile::TempDir;
@@ -839,4 +841,268 @@ fn the_runner_reports_errors_as_json_for_the_json_flag_of_logs() {
         let value: serde_json::Value = serde_json::from_str(&err).expect("JSON");
         assert_eq!(value["error"]["code"], "invalid_argument", "{args}: {err}");
     }
+}
+
+/// Reads `second|level|component|message|key=value`, where empty parts are left
+/// out, and lines that start with a space as continuations.
+fn piped(component: Option<&str>, line: &str) -> Option<ParsedLine> {
+    if line.starts_with(' ') {
+        return Some(ParsedLine::Continuation);
+    }
+    let mut parts = line.split('|');
+    let second = parts.next()?;
+    let level = parts.next()?;
+    let named = parts.next()?;
+    let mut record = LogRecord::new(parts.next()?);
+
+    if !second.is_empty() {
+        let second: u64 = second.parse().ok()?;
+        // 2026-03-10T11:00:00Z
+        record = record.time(UNIX_EPOCH + Duration::from_secs(1_773_140_400 + second));
+    }
+    if !level.is_empty() {
+        record = record.level(level.parse::<Level>().ok()?);
+    }
+    if !named.is_empty() {
+        record = record.component(named);
+    }
+    for part in parts {
+        let (key, value) = part.split_once('=')?;
+        record = record.field(key, value);
+    }
+    // The component of the file reaches the parser.
+    if let Some(file) = component {
+        record = record.field("file", file);
+    }
+    return Some(ParsedLine::Record(record));
+}
+
+fn parsed_log(directory: &TempDir, content: &str) -> (PathBuf, Source) {
+    let (path, source) = log_in(directory, content);
+    return (path, source.parser(piped));
+}
+
+fn json_lines(run: &Run) -> Vec<serde_json::Value> {
+    return run
+        .lines()
+        .iter()
+        .map(|line| return serde_json::from_str(line).expect("json"))
+        .collect();
+}
+
+#[test]
+fn parsed_records_are_filtered_and_printed_like_any_other() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = parsed_log(
+        &directory,
+        "1|info||started|user=ada\r\n2|warn|api|slow|level=7\nnoise\n",
+    );
+
+    let text = run(&source, &["--utc"]);
+    assert_eq!(
+        text.lines(),
+        [
+            "11:00:01 INFO  started user=ada",
+            "11:00:02 WARN  api: slow level=7",
+        ]
+    );
+    assert!(
+        text.err.ends_with(":3 (unrecognized record)\n"),
+        "{}",
+        text.err
+    );
+
+    assert_eq!(
+        json_lines(&run(&source, &["--json"])),
+        [
+            serde_json::json!({
+                "time": "2026-03-10T11:00:01Z",
+                "level": "info",
+                "message": "started",
+                "user": "ada",
+            }),
+            // The standard key wins over a field of the same name.
+            serde_json::json!({
+                "time": "2026-03-10T11:00:02Z",
+                "level": "warn",
+                "component": "api",
+                "message": "slow",
+            }),
+        ]
+    );
+    for args in [
+        &["-l", "warn"][..],
+        &["-c", "api"],
+        &["--since", "2026-03-10T11:00:02Z"],
+    ] {
+        assert_eq!(messages(&run(&source, args)), ["level=7"], "{args:?}");
+    }
+
+    assert_eq!(
+        messages(&run(&source, &["--field", "user=ada"])),
+        ["user=ada"]
+    );
+
+    let plain = source.plain_text();
+    assert_eq!(run(&plain, &[]).lines()[2], "noise");
+}
+
+#[test]
+fn records_without_time_or_level_fail_the_filters_that_need_them() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = parsed_log(&directory, "|info||untimed\n1|||unleveled\n2|info||whole\n");
+
+    let shown = run(&source, &["--utc"]);
+    assert_eq!(
+        shown.lines(),
+        [
+            "INFO  untimed",
+            "11:00:01 unleveled",
+            "11:00:02 INFO  whole",
+        ]
+    );
+    assert_eq!(
+        messages(&run(&source, &["-l", "trace"])),
+        ["untimed", "whole"]
+    );
+    assert_eq!(
+        messages(&run(&source, &["--since", "2026-03-10T11:00:00Z"])),
+        ["unleveled", "whole"]
+    );
+}
+
+#[test]
+fn parsed_files_and_their_backups_merge_by_time() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path();
+    fs::write(path.join("a.log.1"), "1|info||a1\n").expect("write");
+    fs::write(path.join("a.log"), "4|info||a4\n").expect("write");
+    fs::write(path.join("b.log"), "2|info||b2\n3|info||b3\n").expect("write");
+    let source = Source::files([
+        LogFile::new(path.join("a.log")).component("a"),
+        LogFile::new(path.join("b.log")).component("b"),
+    ])
+    .parser(piped);
+
+    let records = json_lines(&run(&source, &["--json", "-n", "3"]));
+
+    let shown: Vec<(&str, &str, &str)> = records
+        .iter()
+        .map(|record| {
+            let text = |key: &str| return record[key].as_str().expect("text");
+            return (text("message"), text("component"), text("file"));
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [("b2", "b", "b"), ("b3", "b", "b"), ("a4", "a", "a")]
+    );
+}
+
+#[test]
+fn continuation_lines_stay_with_their_record() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("app.log");
+    // The rotation fell inside the record, and the oldest line lost its start.
+    fs::write(
+        directory.path().join("app.log.1"),
+        " lost start\n1|error||crash\n at one\n",
+    )
+    .expect("write");
+
+    fs::write(&path, "  at two\n2|info||after\n").expect("write");
+    let source = Source::file(LogFile::new(&path)).parser(piped);
+
+    let all = run(&source, &["--utc"]);
+    assert_eq!(
+        all.lines(),
+        [
+            " lost start",
+            "11:00:01 ERROR crash",
+            "                at one",
+            "                 at two",
+            "11:00:02 INFO  after",
+        ]
+    );
+    assert_eq!(all.err, "");
+
+    // Filtered, matched and counted as one record.
+    for args in [&["--grep", "at two"][..], &["-l", "error"], &["-n", "2"]] {
+        let records = json_lines(&run(&source, &[args, &["--json"]].concat()));
+        assert_eq!(
+            records[0]["continuation"],
+            serde_json::json!([" at one", "  at two"]),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn parsed_records_cannot_forge_lines_or_send_escapes() {
+    const HOSTILE: &str = "\x1b[2J\x07\r\t\u{9b}\u{202e}";
+
+    #[expect(clippy::unnecessary_wraps, reason = "the parser's signature")]
+    fn hostile(_: Option<&str>, line: &str) -> Option<ParsedLine> {
+        if line == "more" {
+            return Some(ParsedLine::Continuation);
+        }
+        let text = |name: &str| return format!("{name}{HOSTILE}\n");
+        return Some(ParsedLine::Record(
+            LogRecord::new(text("message"))
+                .component(text("component"))
+                .field(text("key"), text("value"))
+                .field("list", vec![text("item")]),
+        ));
+    }
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = log_in(&directory, "one\nmore\n");
+    let source = source.parser(hostile);
+    let is_raw = |ch: char| return ch.is_control() || ch == '\u{202e}';
+
+    let text = run(&source, &["-v"]);
+    let lines = text.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let json = run(&source, &["--json"]);
+    assert_eq!(json.lines().len(), 1);
+    for line in lines.iter().chain(&json.lines()) {
+        assert!(!line.chars().any(is_raw), "{line:?}");
+    }
+
+    // A continuation line is as untrusted as the rest.
+    let (_, source) = log_in(&directory, "one\n \x1b[2J\u{202e}\n");
+    let shown = run(&source.parser(piped).plain_text(), &[]);
+    assert!(
+        !shown.out.replace('\n', "").chars().any(is_raw),
+        "{:?}",
+        shown.out
+    );
+}
+
+#[test]
+fn an_unended_line_that_parses_is_shown_when_nothing_will_follow() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (path, source) = parsed_log(&directory, "1|info||whole\n2|info||unended");
+    assert_eq!(messages(&run(&source, &[])), ["whole", "unended"]);
+
+    fs::write(&path, "1|info||whole\n2|in").expect("write");
+
+    let shown = run(&source, &[]);
+    assert_eq!(messages(&shown), ["whole"]);
+    assert_eq!(shown.err, "");
+}
+
+#[test]
+fn a_record_stops_growing_at_the_size_cap() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let line = format!(" {}\n", "x".repeat(1024 * 1024 - 1));
+    let content = "1|info||big\n".to_owned() + &line.repeat(5) + "2|info||after\n";
+    let (_, source) = parsed_log(&directory, &content);
+
+    let shown = run(&source, &["--json"]);
+
+    let records = json_lines(&shown);
+    assert_eq!(records[0]["continuation"].as_array().map(Vec::len), Some(3));
+    assert_eq!(records[1]["message"], "after");
+    assert_eq!(shown.err.lines().count(), 2, "{}", shown.err);
 }

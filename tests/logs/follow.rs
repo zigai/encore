@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use encore::logs::{Console, Layout, LogFile, Source};
 
 use super::pty::LIMIT;
-use super::{Run, at, layout, messages, run};
+use super::{Run, at, layout, messages, piped, run};
 
 type Action = (&'static str, Box<dyn FnOnce() + Send>);
 
@@ -31,6 +31,7 @@ impl Screen {
 
     fn wait_for(&self, needle: &str) {
         let started = Instant::now();
+
         let mut text = self.0.text.lock().expect("text");
         while !text.contains(needle) {
             let left = LIMIT.saturating_sub(started.elapsed());
@@ -58,7 +59,9 @@ impl Write for Screen {
         {
             actions.remove(index).1();
         }
+
         self.0.changed.notify_all();
+
         return Ok(buf.len());
     }
 
@@ -94,8 +97,10 @@ impl Follower {
             let stopped = || return flag.load(Ordering::Relaxed);
             let mut console = Console::new(&mut input, &mut out, &mut err).stop_when(&stopped);
             request.run(&source, &mut console).expect("follow");
+
             return String::from_utf8(err).expect("utf-8 warnings");
         });
+
         return Self {
             screen,
             stop,
@@ -146,6 +151,7 @@ pub(crate) fn follow_until(layout: &Layout, source: &Source, args: &[&str], mark
         let mut console = Console::new(&mut input, &mut out, &mut err).stop_when(&stopped);
         return request.run(source, &mut console);
     });
+
     return Run {
         result,
         out: screen.text(),
@@ -174,6 +180,7 @@ fn rotate(path: &Path) {
             fs::rename(backup(number), backup(number + 1)).expect("shift");
         }
     }
+
     fs::rename(path, backup(1)).expect("rotate");
 }
 
@@ -183,6 +190,7 @@ fn nothing_is_lost_or_repeated_when_the_files_change() {
     let path = directory.path().join("app.log");
     let late = directory.path().join("late/late.log");
     fs::write(directory.path().join("app.log.1"), record("backup")).expect("write");
+
     append(&path, &record("start"));
     let source = Source::files([LogFile::new(&path), LogFile::new(&late)]);
 
@@ -193,30 +201,38 @@ fn nothing_is_lost_or_repeated_when_the_files_change() {
     // A file and directory that did not exist at the start.
     fs::create_dir_all(late.parent().expect("parent")).expect("mkdir");
     append(&late, &record("created"));
+
     screen.wait_for("created");
 
     rotate(&path);
     append(&path, &record("rotated"));
+
     screen.wait_for("rotated");
 
     // Rotated away with the new file not yet there.
     rotate(&path);
     append(&path.with_extension("log.1"), &record("after-rename"));
+
     screen.wait_for("after-rename");
+
     append(&path, &record("recreated"));
+
     screen.wait_for("recreated");
 
     File::create(&path).expect("truncate");
     append(&path, &record("cut"));
+
     screen.wait_for("cut");
 
     let replacement = directory.path().join("replacement");
     fs::write(&replacement, record("replaced")).expect("write");
     fs::rename(&replacement, &path).expect("replace");
+
     screen.wait_for("replaced");
 
     fs::remove_file(&path).expect("remove");
     append(&path, &record("anew"));
+
     screen.wait_for("anew");
 
     let (shown, warnings) = follower.finish();
@@ -242,13 +258,16 @@ fn several_changes_between_two_looks_lose_nothing() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("app.log");
     let other = directory.path().join("other.log");
+
     append(&path, &record("start"));
+
     let screen = Screen::default();
 
     // "go" is in the second file, so the first one was already looked at.
     let log = path.clone();
     screen.once_printed("go", move || {
         append(&log, &record("last-before"));
+
         for message in ["second", "third", "fourth"] {
             rotate(&log);
             append(&log, &record(message));
@@ -265,7 +284,9 @@ fn several_changes_between_two_looks_lose_nothing() {
     let source = Source::files([LogFile::new(&path), LogFile::new(&other)]);
     let follower = Follower::start_on(screen, &source, &[]);
     follower.screen.wait_for("start");
+
     append(&other, &record("go"));
+
     follower.screen.wait_for("refilled");
 
     let long = "long".repeat(100);
@@ -290,6 +311,7 @@ fn a_line_is_printed_only_once_it_is_complete() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("app.log");
     let other = directory.path().join("other.log");
+
     append(&path, &(record("start") + "{\"msg\":\"ha"));
     append(&other, "");
     let source = Source::files([LogFile::new(&path), LogFile::new(&other)]);
@@ -305,9 +327,13 @@ fn a_line_is_printed_only_once_it_is_complete() {
         }
     };
     looked("one", "two");
+
     append(&path, "l");
+
     looked("three", "four");
+
     append(&path, "f\"}\n");
+
     screen.wait_for("half");
 
     let (shown, warnings) = follower.finish();
@@ -324,9 +350,11 @@ fn following_reports_bad_lines_and_goes_on() {
 
     let follower = Follower::start(&source, &[]);
     follower.screen.wait_for("start");
+
     append(&path, &"x".repeat(4 * 1024 * 1024 + 1));
     append(&path, "\nbroken\n");
     append(&path, &record("after"));
+
     follower.screen.wait_for("after");
 
     let (shown, warnings) = follower.finish();
@@ -352,6 +380,7 @@ fn zero_lines_read_no_history() {
     let path = directory.path().join("app.log");
     let other = directory.path().join("other.log");
     fs::write(directory.path().join("app.log.1"), record("backup")).expect("write");
+
     // A line that is being written when following starts was never complete before.
     let line = record("begun");
     let (begun, rest) = line.split_at(10);
@@ -365,17 +394,75 @@ fn zero_lines_read_no_history() {
     while !screen.text().contains("ready") {
         assert!(started.elapsed() < LIMIT, "not following");
         append(&other, &record("ready"));
+
         thread::sleep(Duration::from_millis(20));
     }
+
     append(&path, rest);
     append(&path, &record("new"));
+
     screen.wait_for("new");
+
     rotate(&path);
     append(&path, &record("next"));
+
     screen.wait_for("next");
 
     let (mut shown, warnings) = follower.finish();
     shown.retain(|message| return message != "ready");
     assert_eq!(shown, ["begun", "new", "next"]);
     assert_eq!(warnings, "");
+}
+
+#[test]
+fn parsed_records_appended_while_following_keep_their_continuations() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("app.log");
+    append(&path, "1|info||start\n");
+    let source = Source::file(LogFile::new(&path)).parser(piped);
+
+    let follower = Follower::start(&source, &["--grep", "trace|start|after"]);
+    let screen = follower.screen.clone();
+    screen.wait_for("start");
+
+    // The filter looks at the whole record, and nothing has to follow it.
+    append(&path, "2|error||crash\n trace\n");
+
+    screen.wait_for("crash");
+
+    // A line that comes after its record was printed is not lost.
+    append(&path, " trace-late\n");
+
+    screen.wait_for("trace-late");
+
+    rotate(&path);
+    append(&path, "3|info||after\n");
+
+    screen.wait_for("after");
+
+    let (_, warnings) = follower.finish();
+    let lines: Vec<String> = screen
+        .text()
+        .lines()
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().skip(2).collect();
+            return words.join(" ");
+        })
+        .collect();
+    assert_eq!(warnings, "");
+    assert_eq!(
+        lines,
+        [
+            "INFO start",
+            "ERROR crash",
+            "",
+            "ERROR trace-late",
+            "INFO after"
+        ]
+    );
+    assert!(
+        screen
+            .text()
+            .contains("crash\n                           trace\n")
+    );
 }

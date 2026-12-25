@@ -32,6 +32,7 @@ use thiserror::Error;
 pub use command::{Args, Layout, Spec, Standard};
 pub use console::Console;
 pub use level::Level;
+pub use record::{LogRecord, ParsedLine};
 pub use request::Request;
 pub use source::{Journal, LogFile, Source};
 

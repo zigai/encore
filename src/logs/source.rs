@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::ptr;
+
+use super::record::ParsedLine;
 
 /// One active log file. Its rotated backups are `<path>.1` (newest) to `<path>.N`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +61,11 @@ impl Journal {
     // The arguments that select the unit.
     pub(super) fn selection(&self) -> Vec<String> {
         let mut args = Vec::new();
+
         if self.user {
             args.push("--user".to_owned());
         }
+
         args.push(format!("--unit={}", self.unit));
         return args;
     }
@@ -72,11 +77,24 @@ pub(super) enum Backend {
     Journal(Journal),
 }
 
+// The application's reader of one line, compared by address.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Parser(pub(super) fn(Option<&str>, &str) -> Option<ParsedLine>);
+
+impl PartialEq for Parser {
+    fn eq(&self, other: &Self) -> bool {
+        return ptr::fn_addr_eq(self.0, other.0);
+    }
+}
+
+impl Eq for Parser {}
+
 /// Where the records of an application are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub(super) backend: Backend,
     pub(super) plain_text: bool,
+    pub(super) parser: Option<Parser>,
 }
 
 impl Source {
@@ -92,6 +110,7 @@ impl Source {
         return Self {
             backend: Backend::Files(files.into_iter().collect()),
             plain_text: false,
+            parser: None,
         };
     }
 
@@ -101,10 +120,28 @@ impl Source {
         return Self {
             backend: Backend::Journal(journal),
             plain_text: false,
+            parser: None,
         };
     }
 
-    /// Shows lines of files that are not JSON objects as messages, instead of warning
+    /// Reads file lines with `parse` instead of as JSON; journals ignore it.
+    ///
+    /// `parse` gets the file's [component](LogFile::component) and a line without its
+    /// ending, decoded lossily. `None` marks an unreadable line, as
+    /// [`plain_text`](Source::plain_text) describes. A
+    /// [`ParsedLine::Continuation`] stays with the record before it, or stands
+    /// alone without one.
+    ///
+    /// `--json` prints a record as an object of `time`, `level`, `component`,
+    /// `message`, its fields and a `continuation` array. Absent keys are left
+    /// out; these names win over fields.
+    #[must_use]
+    pub const fn parser(mut self, parse: fn(Option<&str>, &str) -> Option<ParsedLine>) -> Self {
+        self.parser = Some(Parser(parse));
+        return self;
+    }
+
+    /// Shows lines of files that are not records as messages, instead of warning
     /// about them and leaving them out.
     #[must_use]
     pub const fn plain_text(mut self) -> Self {

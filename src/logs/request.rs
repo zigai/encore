@@ -397,6 +397,7 @@ fn run_view(view: &View, source: &Source, console: &mut Console<'_>) -> Result<(
         lines: view.lines,
         watch: view.watch,
         plain_text: source.plain_text,
+        parser: source.parser,
     };
     return match &source.backend {
         Backend::Files(files) => follow::show(files, selection, &mut output),

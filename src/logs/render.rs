@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::iter;
 
 use jiff::tz::TimeZone;
@@ -5,7 +6,8 @@ use jiff::{Timestamp, ZonedDateTime};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::record::Record;
+use super::record::{Origin, Record};
+use crate::doctor::escape_json;
 use crate::term::escape_controls;
 use crate::width::visible_width;
 
@@ -25,7 +27,9 @@ const HIGH_SIGNAL: [&str; 8] = [
     "duration_ns",
     "operation",
 ];
+
 const PRUNED: [&str; 3] = ["pid", "version", "commit"];
+
 const HIGHLIGHTED: [&str; 7] = [
     "status",
     "code",
@@ -35,7 +39,12 @@ const HIGHLIGHTED: [&str; 7] = [
     "duration_us",
     "duration_ns",
 ];
+
 const MIN_WRAP_BODY: usize = 16;
+// Keeps a continuation line from looking like a record of its own.
+const MIN_CONTINUATION_INDENT: usize = 4;
+// The keys of a normalized JSON record, which fields cannot take.
+const STANDARD_KEYS: [&str; 5] = ["time", "level", "component", "message", "continuation"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -68,6 +77,10 @@ struct Normalized<'record> {
     #[serde(skip_serializing_if = "Option::is_none")]
     component: Option<&'record str>,
     message: &'record str,
+    #[serde(flatten)]
+    fields: BTreeMap<&'record str, &'record Value>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    continuation: &'record [String],
 }
 
 impl Renderer {
@@ -77,15 +90,22 @@ impl Renderer {
             return Ok(self.text(record));
         }
 
-        let stored = if record.structured {
+        let stored = if record.origin == Origin::Json {
             record.raw.clone()
         } else {
-            serde_json::to_string(&Normalized {
+            escape_json(&serde_json::to_string(&Normalized {
                 time: record.time.map(|time| return time.to_string()),
                 level: record.level.map(|level| return level.name()),
                 component: record.component.as_deref(),
                 message: &record.message,
-            })?
+                fields: record
+                    .fields
+                    .iter()
+                    .filter(|(key, _)| return !STANDARD_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| return (key.as_str(), value))
+                    .collect(),
+                continuation: &record.continuation,
+            })?)
         };
         if self.format == Format::PrettyJson {
             return Ok(indent(&stored));
@@ -126,9 +146,10 @@ impl Renderer {
         if let Some(time) = record.time {
             push(&self.timestamp(time), TIME);
         }
+
         let level = record
             .level
-            .or_else(|| return record.structured.then_some(super::Level::Info));
+            .or_else(|| return (record.origin == Origin::Json).then_some(super::Level::Info));
         if let Some(level) = level {
             let style = match level {
                 super::Level::Trace => "\x1b[1;37m",
@@ -142,14 +163,23 @@ impl Renderer {
         }
 
         let tokens = self.body(record);
-        if tokens.is_empty() {
+        let mut text = if tokens.is_empty() {
             prefix.truncate(prefix.trim_end().len());
-            return prefix;
-        }
-        return match self.wrap {
-            Some(width) => wrap(prefix, hang, &tokens, width),
-            None => prefix + &tokens.join(" "),
+            prefix
+        } else if let Some(width) = self.wrap {
+            wrap(prefix, hang, &tokens, width)
+        } else {
+            prefix + &tokens.join(" ")
         };
+
+        let indent = " ".repeat(hang.max(MIN_CONTINUATION_INDENT));
+
+        for line in &record.continuation {
+            text.push('\n');
+            text.push_str(&indent);
+            text.push_str(&escape_controls(line));
+        }
+        return text;
     }
 
     fn timestamp(&self, time: Timestamp) -> String {
@@ -175,10 +205,12 @@ impl Renderer {
     // The words and fields after the level, each of which stays on one line.
     fn body(&self, record: &Record) -> Vec<String> {
         let mut tokens = Vec::new();
+
         if let Some(component) = &record.component {
             let name = format!("{}:", escape_controls(component));
             tokens.push(self.styled(&name, COMPONENT));
         }
+
         if !record.message.is_empty() {
             let message = escape_controls(&record.message);
             tokens.extend(message.split(' ').map(str::to_owned));
@@ -266,6 +298,7 @@ fn duration(key: &str, value: &Value) -> Option<String> {
         return Some(format!("{:.1}s", millis / 1e3));
     }
     let seconds = (millis / 1e3).round();
+
     return Some(format!(
         "{:.0}m{:.0}s",
         (seconds / 60.0).floor(),
@@ -317,6 +350,7 @@ fn indent(json: &str) -> String {
             escaped = !escaped && ch == '\\';
             continue;
         }
+
         if ch.is_ascii_whitespace() {
             continue;
         }
@@ -329,6 +363,7 @@ fn indent(json: &str) -> String {
             out.push(ch);
             continue;
         }
+
         if opened {
             newline(&mut out, depth);
             opened = false;
@@ -345,5 +380,6 @@ fn indent(json: &str) -> String {
             _ => {}
         }
     }
+
     return out;
 }

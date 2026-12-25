@@ -30,6 +30,7 @@ impl Filter {
                 return false;
             }
         }
+
         return self.matches_component(record.component.as_deref())
             && self.matches_time(record.time)
             && self
@@ -81,6 +82,10 @@ fn matches_field(filter: &FieldFilter, record: &Record) -> bool {
 
 fn grep(pattern: &Regex, record: &Record) -> bool {
     return pattern.is_match(&record.raw)
+        || record
+            .continuation
+            .iter()
+            .any(|line| return pattern.is_match(line))
         || pattern.is_match(&record.message)
         || record
             .component
