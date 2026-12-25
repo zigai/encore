@@ -1,15 +1,19 @@
 //! Editing text in the user's editor through a private temporary file.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, ExitStatus};
 
+use tempfile::TempPath;
 use thiserror::Error;
 
 use crate::cli::{EXIT_USAGE, exit_code_for_io};
 use crate::pager::resolve_pager_command;
 use crate::process::{ProcessGroup, ProcessOptions};
+use crate::signal::UnlinkOnExit;
 
 #[cfg(not(windows))]
 const FALLBACK_EDITOR: &str = "vi";
@@ -87,6 +91,40 @@ impl EditError {
     }
 }
 
+struct EditFile {
+    // Fields drop in this order: the file is removed before it is deregistered.
+    path: TempPath,
+    _removal: UnlinkOnExit,
+}
+
+impl EditFile {
+    fn create(text: &str, extension: &str) -> io::Result<Self> {
+        let mut open = File::options();
+        open.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        open.mode(0o600);
+
+        let file = tempfile::Builder::new()
+            .prefix("edit-")
+            .suffix(extension)
+            .make(|path| {
+                // Registered first, so no signal finds the file unregistered.
+                let removal = UnlinkOnExit::new(path);
+                return Ok((open.open(path)?, removal));
+            })?;
+        // The handle closes on return, as some editors require.
+        let ((mut handle, removal), path) = file.into_parts();
+        let file = Self {
+            path,
+            _removal: removal,
+        };
+
+        handle.write_all(text.as_bytes())?;
+
+        return Ok(file);
+    }
+}
+
 /// Opens `text` in the user's editor with default options and returns the new text.
 ///
 /// # Errors
@@ -98,10 +136,10 @@ pub fn edit(text: &str) -> Result<String, EditError> {
 
 /// Opens `text` in the user's editor and returns the new text.
 ///
-/// The editor is `$VISUAL`, then `$EDITOR`, then `vi` (`notepad` on Windows). Its
-/// value may contain arguments and quotes; no shell runs it. The text goes through a
-/// temporary file that only the user can read and that is removed before returning.
-/// The editor gets the terminal foreground, so `Ctrl-C` reaches it and not the caller.
+/// The editor is `$VISUAL`, then `$EDITOR`, then `vi` (`notepad` on Windows), with
+/// optional arguments and quotes but no shell. The text goes through a private
+/// temporary file, removed on return or when a signal ends the caller. The editor gets
+/// the terminal foreground, so `Ctrl-C` reaches it and not the caller.
 ///
 /// # Errors
 ///
@@ -112,13 +150,7 @@ pub fn edit_with(text: &str, options: &EditOptions) -> Result<String, EditError>
         return Err(EditError::NoTerminal);
     }
 
-    let mut file = tempfile::Builder::new()
-        .prefix("edit-")
-        .suffix(&options.extension)
-        .tempfile()?;
-    file.write_all(text.as_bytes())?;
-    // Closes the handle, which some editors require, and removes the file on drop.
-    let path = file.into_temp_path();
+    let file = EditFile::create(text, &options.extension)?;
 
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
@@ -130,7 +162,7 @@ pub fn edit_with(text: &str, options: &EditOptions) -> Result<String, EditError>
     let editor = resolve_pager_command(Some(&editor));
 
     let mut command = Command::new(&editor.program);
-    command.args(&editor.args).arg(&path);
+    command.args(&editor.args).arg(&file.path);
 
     let status = ProcessGroup::spawn_with(command, ProcessOptions::new().foreground(true))
         .map_err(|source| {
@@ -145,7 +177,7 @@ pub fn edit_with(text: &str, options: &EditOptions) -> Result<String, EditError>
         return Err(EditError::Failed { status });
     }
 
-    let edited = fs::read_to_string(&path)?;
+    let edited = fs::read_to_string(&file.path)?;
 
     if edited == text || (!options.allow_empty && edited.trim().is_empty()) {
         return Err(EditError::Unchanged);

@@ -9,11 +9,14 @@ use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use encore::editor::{EditError, EditOptions, edit_with};
-use pty::{Pty, Reaped, new_session, scenario, scenario_command};
+use pty::{LIMIT, Pty, Reaped, new_session, scenario, scenario_command};
 use tempfile::TempDir;
 
 /// Records its arguments and the file it was given, then runs `$ACTION` on the file.
@@ -189,6 +192,70 @@ fn interrupt_ends_the_editor_and_still_removes_the_file() {
     assert!(status.success(), "{status}\n{}", terminal.finish());
     assert_eq!(editing.read("outcome"), "failed None");
     editing.assert_temporary_file_removed();
+}
+
+// Running means neither gone nor a zombie.
+fn is_running(pid: &str) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    return stat
+        .rsplit_once(") ")
+        .is_some_and(|(_, rest)| return !rest.starts_with(['Z', 'X']));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_that_ends_the_caller_removes_the_file_and_ends_the_editor() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let editing = Editing::new("editor");
+        let mut terminal = Pty::open(80);
+        // Ignoring `SIGHUP` keeps the hangup of the dying session from ending the
+        // editor.
+        let action = "trap '' HUP; echo $$ > \"$RECORD/pid\"; echo editor-ready; exec sleep 30";
+        let mut command = editing.command("edit", action);
+        command
+            .env("EDITOR", &editing.script)
+            .env("TMPDIR", editing.directory.path())
+            .stdin(terminal.stdio())
+            .stdout(terminal.stdio())
+            .stderr(terminal.stdio());
+        new_session(&mut command, true);
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                // The test runner's parent may ignore signals.
+                for signal in [libc::SIGTERM, libc::SIGHUP] {
+                    let _ = libc::signal(signal, libc::SIG_DFL);
+                }
+                return Ok(());
+            });
+        }
+        let mut child = Reaped(command.spawn().expect("spawn scenario"));
+        drop(command);
+
+        terminal.wait_for("editor-ready");
+
+        let editor = editing.read("pid").trim().to_owned();
+        let path = editing.read("path");
+
+        let pid = libc::pid_t::try_from(child.0.id()).expect("pid");
+        // SAFETY: the ID is that of this test's child, which is not reaped yet.
+        unsafe { libc::kill(pid, signal) };
+        let status = child.wait();
+
+        assert_eq!(status.signal(), Some(signal), "{status:?}");
+        assert!(!Path::new(&path).exists(), "{path} left behind");
+        let started = Instant::now();
+
+        while is_running(&editor) {
+            if started.elapsed() >= LIMIT {
+                // SAFETY: the ID belongs to the editor this test started.
+                unsafe { libc::kill(editor.parse().expect("pid"), libc::SIGKILL) };
+                panic!("the editor kept running");
+            }
+
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]

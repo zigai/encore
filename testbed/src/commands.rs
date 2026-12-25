@@ -19,6 +19,7 @@ use encore::version::VersionInfo;
 use signal_hook::flag;
 
 use crate::completion;
+use crate::signals::{self, ChildrenArgs};
 
 #[derive(Debug, Parser)]
 #[command(name = "testbed", about = "Exercises the encore runner")]
@@ -68,6 +69,8 @@ enum Task {
     },
     #[command(about = "Run this program in a background process group")]
     Background,
+    #[command(about = "Leave child process groups running")]
+    Children(ChildrenArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -211,6 +214,7 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
         Task::Fail(args) => return Err(fail(args)?),
         Task::Foreign { graceful } => foreign(ctx, *graceful)?,
         Task::Background => background()?,
+        Task::Children(args) => signals::run(ctx, args)?,
     }
     return Ok(());
 }

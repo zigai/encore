@@ -1,9 +1,10 @@
 //! Child processes that run in their own process group and end with their descendants.
 //!
-//! A [`ProcessGroup`] that is terminated, timed out or dropped before it was waited
-//! for ends every process in the group. A descendant that moves to another group or
-//! session is not reached. Signals that end the parent do not end the group: callers
-//! that handle `SIGINT` or `SIGTERM` terminate it themselves.
+//! A [`ProcessGroup`] that is terminated, timed out or dropped unwaited ends its whole
+//! group. A signal that ends the parent, `process::exit`, returning from `main` and an
+//! aborting panic send running groups `SIGTERM` and `SIGCONT`, at most 64 of them.
+//! A [`Shutdown`](crate::run::Shutdown) token or another library's handler defers this.
+//! Descendants that leave the group are not reached.
 //!
 //! On non-Unix targets only the direct child is ended.
 
@@ -153,6 +154,8 @@ impl ProcessGroup {
         #[cfg(not(unix))]
         let blocking = true;
         if blocking {
+            #[cfg(unix)]
+            self.group.retire_after_exit();
             let status = self.child.wait()?;
             self.released = true;
             return Ok(status);
@@ -177,7 +180,15 @@ impl ProcessGroup {
     ///
     /// Returns an [`io::Error`] when waiting fails.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
+        #[cfg(unix)]
+        let running = self.group.keeps_running();
+        #[cfg(not(unix))]
+        let running = false;
+        let status = if running {
+            None
+        } else {
+            self.child.try_wait()?
+        };
 
         if status.is_some() {
             self.released = true;
@@ -260,6 +271,8 @@ mod unix {
     use std::ptr;
     use std::time::{Duration, Instant};
 
+    use crate::signal::{GroupSlot, Spawning};
+    use crate::term;
     use crate::tty;
 
     use super::{FIRST_POLL, back_off};
@@ -298,10 +311,14 @@ mod unix {
     }
 
     pub(super) struct Prepared {
+        // Dropped first, so a failed start has the terminal back before signals arrive.
         terminal: Option<Terminal>,
+        spawning: Option<Spawning>,
     }
 
     pub(super) fn prepare(command: &mut Command, foreground: bool) -> Prepared {
+        term::install_restore_hooks();
+
         command.process_group(0);
 
         // Without a controlling terminal there is no foreground to lend.
@@ -338,13 +355,17 @@ mod unix {
             }
         }
 
-        return Prepared { terminal };
+        let spawning = Spawning::begin(command);
+
+        return Prepared { terminal, spawning };
     }
 
     impl Prepared {
         pub(super) fn into_group(self, child_id: u32) -> io::Result<Group> {
+            let id = libc::pid_t::try_from(child_id).map_err(io::Error::other)?;
             return Ok(Group {
-                id: libc::pid_t::try_from(child_id).map_err(io::Error::other)?,
+                id,
+                slot: self.spawning.map(|spawning| return spawning.started(id)),
                 terminal: self.terminal,
                 gone: false,
             });
@@ -354,6 +375,9 @@ mod unix {
     #[derive(Debug)]
     pub(super) struct Group {
         id: libc::pid_t,
+        /// Held while the group ends with the program, and given up before the child is
+        /// reaped.
+        slot: Option<GroupSlot>,
         terminal: Option<Terminal>,
         /// Set once the group is empty, because its ID may then be reused.
         gone: bool,
@@ -362,6 +386,30 @@ mod unix {
     impl Group {
         pub(super) const fn has_terminal(&self) -> bool {
             return self.terminal.is_some();
+        }
+
+        /// Waits, without reaping, for a registered child to exit and deregisters it.
+        pub(super) fn retire_after_exit(&mut self) {
+            if self.slot.is_some() {
+                // A failure other than an interruption means the child is already gone.
+                while has_exited(self.id, 0).is_err_and(|err| {
+                    return err.kind() == io::ErrorKind::Interrupted;
+                }) {}
+                self.slot = None;
+            }
+        }
+
+        /// Deregisters a child that has exited, before it is reaped. Returns `true`
+        /// while a registered child runs, which must then not be reaped.
+        pub(super) fn keeps_running(&mut self) -> bool {
+            if self.slot.is_none() {
+                return false;
+            }
+            if matches!(has_exited(self.id, libc::WNOHANG), Ok(false)) {
+                return true;
+            }
+            self.slot = None;
+            return false;
         }
 
         pub(super) fn take_back_terminal(&mut self) {
@@ -402,6 +450,9 @@ mod unix {
             signal_group(self.id, libc::SIGTERM)?;
             // A stopped process acts on `SIGTERM` only once it continues.
             signal_group(self.id, libc::SIGCONT)?;
+            // The group has what a signal to the parent would send, and waiting for it
+            // reaps the child.
+            self.slot = None;
 
             if !wait_until_empty(self.id, child, grace)? {
                 signal_group(self.id, libc::SIGKILL)?;
@@ -461,6 +512,27 @@ mod unix {
             Err(err) if err.raw_os_error() != Some(libc::ESRCH) => Err(err),
             _ => Ok(()),
         };
+    }
+
+    fn has_exited(child: libc::pid_t, options: libc::c_int) -> io::Result<bool> {
+        let id = libc::id_t::try_from(child).map_err(io::Error::other)?;
+
+        // SAFETY: `siginfo_t` is a plain C struct for which all zero bytes are valid.
+        let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+        // SAFETY: `info` is a valid `siginfo_t` for `waitid` to fill. `WNOWAIT` leaves
+        // the child for `Child` to reap.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | options,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(info.si_signo == libc::SIGCHLD);
     }
 
     fn is_stopped(child: libc::pid_t) -> bool {

@@ -1,6 +1,13 @@
 //! Signal handlers: end by signal with the terminal restored, graceful shutdown, and
 //! broken pipes. Everything a handler reaches is async-signal-safe.
 
+#[cfg(unix)]
+use std::ffi::c_char;
+use std::path::Path;
+#[cfg(unix)]
+use std::ptr;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicPtr, Ordering};
 #[cfg(not(unix))]
 use std::thread;
 use std::time::Duration;
@@ -8,11 +15,12 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(unix)]
-use self::unix::{arm, disarm, wait_for_signal};
-#[cfg(unix)]
 pub(crate) use self::unix::{
-    install_pipe, install_terminating, pipe_policy, received, reset_received, set_pipe_policy,
+    GroupSlot, Spawning, end_leftovers, install_pipe, install_terminating, pipe_policy, received,
+    reset_received, set_pipe_policy,
 };
+#[cfg(unix)]
+use self::unix::{arm, disarm, wait_for_signal};
 
 /// What happens when a write to standard output finds that its reader is gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,14 +108,54 @@ impl Drop for Shutdown {
     }
 }
 
+/// Removes a file when a signal or `process::exit` ends the program while this lives.
+///
+/// Does nothing on non-Unix targets, or when more files are registered than there are
+/// slots for.
+pub(crate) struct UnlinkOnExit {
+    #[cfg(unix)]
+    slot: Option<&'static AtomicPtr<c_char>>,
+}
+
+impl UnlinkOnExit {
+    /// `path` may be registered before the file exists, but must be absolute or stay
+    /// valid from the current directory.
+    pub(crate) fn new(path: &Path) -> Self {
+        #[cfg(unix)]
+        return Self {
+            slot: unix::register_file(path),
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Self {};
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnlinkOnExit {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            // The path is not freed, because a handler may still be reading it.
+            slot.store(ptr::null_mut(), Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix {
+    use std::ffi::{CString, c_char};
     use std::mem;
     use std::os::fd::IntoRawFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::Command;
     use std::ptr;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -126,9 +174,22 @@ mod unix {
     static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
     static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
     static PIPE_POLICY: AtomicU8 = AtomicU8::new(0);
+    const TERMINATING: [c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+    // Group slots hold `FREE`, `SPAWNING` or a group ID; file paths are never freed.
+    // `ENDING` is set before the slots are read and checked after each change, all
+    // `SeqCst`, so no missed child starts and no ID the handler holds is reaped.
+    static GROUPS: [AtomicI32; 64] = [const { AtomicI32::new(FREE) }; 64];
+    static FILES: [AtomicPtr<c_char>; 8] = [const { AtomicPtr::new(ptr::null_mut()) }; 8];
+    static ENDING: AtomicBool = AtomicBool::new(false);
+    const FREE: libc::pid_t = 0;
+    const SPAWNING: libc::pid_t = -1;
+    // A spawn takes milliseconds. The limit only keeps a hung one, or one that waits for
+    // a lock the interrupted thread holds, from keeping the program alive.
+    const SPAWN_WAIT_MS: u32 = 500;
 
     pub(crate) fn install_terminating() {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signal in TERMINATING {
             // A signal the parent ignores stays ignored, and a handler that is already
             // there owns the signal.
             if disposition(signal) == Some(libc::SIG_DFL) {
@@ -271,6 +332,209 @@ mod unix {
         }
     }
 
+    /// A place in the list of process groups that end with the program.
+    #[derive(Debug)]
+    pub(crate) struct GroupSlot(&'static AtomicI32);
+
+    impl GroupSlot {
+        // Returns `None` when all slots are taken.
+        fn reserve() -> Option<Self> {
+            let slot = GROUPS.iter().find(|slot| {
+                return slot
+                    .compare_exchange(FREE, SPAWNING, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
+            })?;
+            let slot = Self(slot);
+
+            if ENDING.load(Ordering::SeqCst) {
+                // Dropping frees the slot and does not return.
+                drop(slot);
+                return None;
+            }
+            return Some(slot);
+        }
+    }
+
+    /// Deregisters the group. Call it before the child is reaped, because this does not
+    /// return once the program is ending, which keeps the group's ID from being reused
+    /// while a handler may still signal it.
+    impl Drop for GroupSlot {
+        fn drop(&mut self) {
+            self.0.store(FREE, Ordering::SeqCst);
+
+            park_if_ending();
+        }
+    }
+
+    // Signals wait while a value of this type lives on the thread.
+    struct BlockedSignals(libc::sigset_t);
+
+    impl BlockedSignals {
+        fn block() -> Self {
+            // SAFETY: Both sets are zeroed locals, `blocked` is initialized by
+            // `sigemptyset` before use, and `pthread_sigmask` only fails for an invalid
+            // `how`.
+            unsafe {
+                let mut blocked: libc::sigset_t = mem::zeroed();
+                let mut previous: libc::sigset_t = mem::zeroed();
+                let _ = libc::sigemptyset(&raw mut blocked);
+
+                for signal in TERMINATING {
+                    let _ = libc::sigaddset(&raw mut blocked, signal);
+                }
+                let _ =
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut previous);
+                return Self(previous);
+            }
+        }
+    }
+
+    impl Drop for BlockedSignals {
+        fn drop(&mut self) {
+            set_mask(&self.0);
+        }
+    }
+
+    /// A child process group on its way into the list of groups.
+    ///
+    /// A signal that ends the program meanwhile waits for [`Spawning::started`]: on this
+    /// thread because it is blocked, and on others because the handler sees the
+    /// reserved slot.
+    pub(crate) struct Spawning {
+        // Freed before the signals are unblocked when the spawn fails.
+        slot: GroupSlot,
+        blocked: BlockedSignals,
+    }
+
+    impl Spawning {
+        /// Call right before spawning `command`, after every other `pre_exec`. Returns
+        /// `None` when all slots are taken.
+        pub(crate) fn begin(command: &mut Command) -> Option<Self> {
+            let blocked = BlockedSignals::block();
+            let slot = GroupSlot::reserve()?;
+            let previous = blocked.0;
+
+            // SAFETY: The closure runs between fork and exec. `unblock_in_child` only
+            // calls `sigaction`, `sigemptyset` and `pthread_sigmask`, which are
+            // async-signal-safe, on locals and a copied `sigset_t`, without allocating
+            // or locking.
+            unsafe {
+                command.pre_exec(move || {
+                    unblock_in_child(&previous);
+                    return Ok(());
+                });
+            }
+
+            return Some(Self { slot, blocked });
+        }
+
+        /// Registers the spawned child's group and unblocks the signals.
+        pub(crate) fn started(self, group: libc::pid_t) -> GroupSlot {
+            let Self { slot, blocked } = self;
+            slot.0.store(group, Ordering::SeqCst);
+
+            drop(blocked);
+            return slot;
+        }
+    }
+
+    // Does what `exec` would do to caught signals, so that one sent since the fork ends
+    // the child instead of running a handler in it.
+    fn unblock_in_child(previous: &libc::sigset_t) {
+        for signal in TERMINATING {
+            let caught = disposition(signal).is_some_and(|current| {
+                return current != libc::SIG_DFL && current != libc::SIG_IGN;
+            });
+            if caught {
+                set_default(signal);
+            }
+        }
+
+        set_mask(previous);
+    }
+
+    fn set_mask(mask: &libc::sigset_t) {
+        // SAFETY: `mask` is an initialized set, and a null old set is allowed.
+        // `pthread_sigmask` is async-signal-safe.
+        let _ = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, ptr::null_mut()) };
+    }
+
+    fn set_default(signal: c_int) {
+        // SAFETY: A zeroed `sigaction` with `SIG_DFL` is a valid default action, and
+        // `sigaction` is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            let _ = libc::sigaction(signal, &raw const action, ptr::null_mut());
+        }
+    }
+
+    pub(super) fn register_file(path: &Path) -> Option<&'static AtomicPtr<c_char>> {
+        term::install_restore_hooks();
+
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?.into_raw();
+        let slot = FILES.iter().find(|slot| {
+            return slot
+                .compare_exchange(ptr::null_mut(), path, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        });
+        if slot.is_none() {
+            // SAFETY: `path` came from `into_raw` above and no slot took it, so this is
+            // the only pointer to it.
+            drop(unsafe { CString::from_raw(path) });
+        }
+
+        park_if_ending();
+
+        return slot;
+    }
+
+    // The thread that ends the program never waits for this one.
+    fn park_if_ending() {
+        while ENDING.load(Ordering::SeqCst) {
+            thread::park();
+        }
+    }
+
+    /// Sends `SIGTERM` to every registered process group and removes every registered
+    /// file. Call it only when the program is certain to end.
+    ///
+    /// Async-signal-safe: it only uses atomics, `poll`, `kill` and `unlink`.
+    pub(crate) fn end_leftovers() {
+        ENDING.store(true, Ordering::SeqCst);
+
+        let mut waited_ms = 0;
+        for slot in &GROUPS {
+            let mut group = slot.load(Ordering::SeqCst);
+
+            while group == SPAWNING && waited_ms < SPAWN_WAIT_MS {
+                // SAFETY: No descriptors are passed, so the null pointer is not read.
+                let _ = unsafe { libc::poll(ptr::null_mut(), 0, 1) };
+                waited_ms += 1;
+                group = slot.load(Ordering::SeqCst);
+            }
+            // Never 0 or -1 when negated, which would address far more than a child.
+            if group > 1 {
+                // SAFETY: `kill` takes plain integers. The ID is that of a child group
+                // that was not reaped when registered, and `ENDING` keeps it unreaped.
+                unsafe {
+                    let _ = libc::kill(-group, libc::SIGTERM);
+                    // A stopped process acts on `SIGTERM` only once it continues.
+                    let _ = libc::kill(-group, libc::SIGCONT);
+                }
+            }
+        }
+
+        for slot in &FILES {
+            let path = slot.load(Ordering::SeqCst);
+            if !path.is_null() {
+                // SAFETY: A non-null slot points to a NUL-terminated string that is
+                // never freed or written again.
+                let _ = unsafe { libc::unlink(path) };
+            }
+        }
+    }
+
     // Cancels the live tokens if this is the first shutdown signal they see.
     fn record(signal: c_int) -> bool {
         let Ok(number) = usize::try_from(signal) else {
@@ -325,6 +589,8 @@ mod unix {
             return;
         }
         if policy == BrokenPipePolicy::ExitZero {
+            end_leftovers();
+
             term::restore_terminal(true);
             // SAFETY: `_exit` is async-signal-safe and takes any status.
             unsafe { libc::_exit(0) };
@@ -346,16 +612,15 @@ mod unix {
     }
 
     fn end_by(signal: c_int) {
+        end_leftovers();
+
         term::restore_terminal(true);
 
-        // SAFETY: `sigaction`, `sigemptyset`, `sigaddset`, `sigprocmask`, `raise` and
-        // `_exit` are async-signal-safe, and every pointer refers to an initialized
-        // local. A zeroed `sigaction` with `SIG_DFL` is a valid default action.
-        unsafe {
-            let mut action: libc::sigaction = mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            let _ = libc::sigaction(signal, &raw const action, ptr::null_mut());
+        set_default(signal);
 
+        // SAFETY: `sigemptyset`, `sigaddset`, `sigprocmask`, `raise` and `_exit` are
+        // async-signal-safe, and every pointer refers to an initialized local.
+        unsafe {
             let mut set: libc::sigset_t = mem::zeroed();
             let _ = libc::sigemptyset(&raw mut set);
             let _ = libc::sigaddset(&raw mut set, signal);

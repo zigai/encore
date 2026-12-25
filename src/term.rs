@@ -426,7 +426,7 @@ impl<W: Write> Drop for CursorGuard<W> {
 }
 
 // Puts signal handlers, the panic hook and the exit handler in place, once each.
-fn install_restore_hooks() {
+pub(crate) fn install_restore_hooks() {
     #[cfg(unix)]
     signal::install_terminating();
 
@@ -450,6 +450,10 @@ pub(crate) fn install_panic_hook() {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             restore_and_release(true);
+
+            // No destructor runs before the abort that follows.
+            #[cfg(all(unix, panic = "abort"))]
+            signal::end_leftovers();
 
             if JSON_RUNS.load(Ordering::SeqCst) == 0 {
                 previous(info);
@@ -506,6 +510,8 @@ impl Drop for QuietPanics {
 
 #[cfg(unix)]
 extern "C" fn restore_at_exit() {
+    signal::end_leftovers();
+
     restore_terminal(true);
 }
 

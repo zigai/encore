@@ -4,6 +4,8 @@
 mod commands;
 #[cfg(unix)]
 mod completion;
+#[cfg(unix)]
+mod signals;
 
 use std::process::ExitCode;
 
