@@ -170,7 +170,8 @@ fn health(loader: &Loader<Settings>) -> Result<(), Failure> {
         config: loader.config_paths(),
         ..Paths::default()
     };
-    let app = Doctor::new("testbed", VersionInfo::new("1.2.3")).paths(paths);
+    let app =
+        Doctor::new("testbed", VersionInfo::new("1.2.3")).paths_with(move || return paths.clone());
     return loader
         .register(app)
         .run(&doctor::DoctorArgs::<false, false>::default());

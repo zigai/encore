@@ -838,7 +838,8 @@ fn report(loader: &Loader<Settings>) -> doctor::Report {
         config: loader.config_paths(),
         ..doctor::Paths::default()
     };
-    let doctor = Doctor::new("app", VersionInfo::new("1.0.0")).paths(paths);
+    let doctor =
+        Doctor::new("app", VersionInfo::new("1.0.0")).paths_with(move || return paths.clone());
     return loader
         .register(doctor)
         .collect(&doctor::Options::default())

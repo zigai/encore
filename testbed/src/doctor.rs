@@ -130,7 +130,7 @@ pub(super) fn diagnostics(version: VersionInfo) -> Result<Doctor, DirsError> {
     };
 
     let mut app = Doctor::new("testbed", version)
-        .paths(paths)
+        .paths_with(move || return paths.clone())
         .env("TESTBED_CONFIG")
         .env("TESTBED_REGISTRY")
         .secret_env("TESTBED_TOKEN")

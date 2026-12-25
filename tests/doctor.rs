@@ -16,7 +16,7 @@ use encore::doctor::{
     BuildInfo, Check, CheckSpec, CheckStatus, ConfigPath, ConfigStatus, DirPath, Doctor,
     DoctorArgs, DoctorError, Fix, FixResult, InstallInfo, NamedPath, Options, Outcome, Paths,
     RenderOptions, Repair, Report, Summary, abbreviate_home, check_binary, check_config_file,
-    check_dir_writable, check_path_copies_in, render_json, render_text,
+    check_dir_writable, check_path_copies_in, config_status, render_json, render_text,
 };
 use encore::version::VersionInfo;
 use serde_json::Value;
@@ -1296,4 +1296,41 @@ fn doctor_takes_global_quiet_and_json_from_either_side() {
             assert!(options.quiet && options.json, "{args:?}: {options:?}");
         }
     }
+}
+
+#[test]
+fn the_path_header_describes_what_the_repairs_left() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let file = directory.path().join("config.toml");
+    let shown = file.clone();
+    let checked = file.clone();
+    let repaired = file.clone();
+    let app = doctor()
+        .paths_with(move || {
+            return Paths {
+                config: vec![ConfigPath {
+                    path: shown.display().to_string(),
+                    status: config_status(&shown, |_| return Ok::<(), String>(())),
+                    source: None,
+                }],
+                ..Paths::default()
+            };
+        })
+        .check(
+            CheckSpec::new("config.file", "Config", move || {
+                if checked.exists() {
+                    return Ok(Outcome::ok("present"));
+                }
+                return Ok(Outcome::warn("absent"));
+            })
+            .repair(Repair::new("write the file", move || {
+                fs::write(&repaired, "")?;
+                return Ok(());
+            })),
+        );
+    let status = |options: Options| return collect(&app, options).paths.config[0].status;
+
+    assert_eq!(status(Options::default()), ConfigStatus::NotFound);
+    assert!(!file.exists());
+    assert_eq!(status(fix_options()), ConfigStatus::Loaded);
 }

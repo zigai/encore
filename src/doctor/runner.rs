@@ -258,15 +258,28 @@ pub enum DoctorError {
 }
 
 /// The checks of one application and what its report header shows.
-#[derive(Debug)]
 pub struct Doctor {
     name: String,
     version: VersionInfo,
     checks: Vec<CheckSpec>,
-    paths: Paths,
+    paths: Option<Box<dyn Fn() -> Paths>>,
     env: Vec<String>,
     secret_env: Vec<String>,
     fix_command: Option<String>,
+}
+
+impl fmt::Debug for Doctor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        return f
+            .debug_struct("Doctor")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("checks", &self.checks)
+            .field("env", &self.env)
+            .field("secret_env", &self.secret_env)
+            .field("fix_command", &self.fix_command)
+            .finish_non_exhaustive();
+    }
 }
 
 #[derive(Clone)]
@@ -284,7 +297,7 @@ impl Doctor {
             name: name.into(),
             version,
             checks: Vec::new(),
-            paths: Paths::default(),
+            paths: None,
             env: Vec::new(),
             secret_env: Vec::new(),
             fix_command: None,
@@ -298,10 +311,11 @@ impl Doctor {
         return self;
     }
 
-    /// Sets the locations shown in the header.
+    /// Sets the locations shown in the header. `paths` is called when a report is
+    /// built, after any repairs, so that it describes what they left.
     #[must_use]
-    pub fn paths(mut self, paths: Paths) -> Self {
-        self.paths = paths;
+    pub fn paths_with(mut self, paths: impl Fn() -> Paths + 'static) -> Self {
+        self.paths = Some(Box::new(paths));
         return self;
     }
 
@@ -370,7 +384,7 @@ impl Doctor {
 
         term::install_panic_hook();
 
-        let _quiet = QuietPanics::new();
+        let quiet = QuietPanics::new();
 
         let mut rows: Vec<Option<Row>> = self.checks.iter().map(|_| return None).collect();
         for &(index, spec) in &order {
@@ -393,6 +407,12 @@ impl Doctor {
         }
 
         report.checks = grouped(rows.into_iter().flatten().map(|row| return row.check));
+        // A panic in the application's own function is reported like any other.
+        drop(quiet);
+
+        if let Some(paths) = &self.paths {
+            report.paths = paths();
+        }
         return Ok(report);
     }
 
@@ -471,8 +491,6 @@ impl Doctor {
             (&self.version).into(),
             InstallInfo::detect(),
         );
-        report.paths = self.paths.clone();
-
         if let Some(command) = &self.fix_command {
             report.fix_command.clone_from(command);
         }
