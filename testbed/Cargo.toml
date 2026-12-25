@@ -1,6 +1,6 @@
 [package]
 name = "testbed"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.85.0"
 description = "A small CLI built on encore that the integration tests run for real."
