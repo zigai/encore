@@ -26,6 +26,8 @@ use crate::cli::EXIT_ERROR;
 use crate::cli::{CODE_INTERNAL_ERROR, EXIT_USAGE, JsonError, exit_code_for_io};
 #[cfg(unix)]
 use crate::signal;
+#[cfg(unix)]
+use crate::tty;
 
 const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
@@ -178,7 +180,7 @@ pub(crate) fn push_escaped(out: &mut String, ch: char) {
 #[must_use]
 pub fn terminal_size() -> Option<(u16, u16)> {
     #[cfg(unix)]
-    if let Some(size) = unix_winsize(libc::STDOUT_FILENO) {
+    if let Some(size) = tty::window_size(&io::stdout()) {
         return Some(size);
     }
 
@@ -191,7 +193,7 @@ pub fn terminal_size() -> Option<(u16, u16)> {
 #[must_use]
 pub fn terminal_height() -> Option<u16> {
     #[cfg(unix)]
-    if let Some((_, rows)) = unix_winsize(libc::STDOUT_FILENO) {
+    if let Some((_, rows)) = tty::window_size(&io::stdout()) {
         return Some(rows);
     }
 
@@ -230,26 +232,6 @@ fn parse_positive_u16(value: Option<&OsStr>) -> Option<u16> {
         return None;
     }
     return Some(parsed);
-}
-
-#[cfg(unix)]
-fn unix_winsize(fd: libc::c_int) -> Option<(u16, u16)> {
-    let mut ws = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-
-    // SAFETY: `ws` is a valid, aligned `libc::winsize` initialized on the stack and
-    // `TIOCGWINSZ` writes only to that struct pointer.
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) };
-
-    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        return Some((ws.ws_col, ws.ws_row));
-    }
-
-    return None;
 }
 
 /// Restores the default `SIGPIPE` disposition (`SIG_DFL`) on Unix.
