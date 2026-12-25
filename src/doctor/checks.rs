@@ -67,6 +67,7 @@ pub fn check_path_copies_in(bin_name: &str, path_var: Option<&OsStr>) -> Check {
             return Check {
                 id: "install.path".to_owned(),
                 group: "Install".to_owned(),
+                label: None,
                 status: CheckStatus::Ok,
                 message: format!("{}, no other copies on PATH", only.display()),
                 details: Vec::new(),
@@ -85,6 +86,7 @@ pub fn check_path_copies_in(bin_name: &str, path_var: Option<&OsStr>) -> Check {
         return Check {
             id: "install.path".to_owned(),
             group: "Install".to_owned(),
+            label: None,
             status: CheckStatus::Warn,
             message: format!("{} copies of {bin_name} found on PATH", found.len()),
             details,
@@ -98,6 +100,7 @@ pub fn check_path_copies_in(bin_name: &str, path_var: Option<&OsStr>) -> Check {
     return Check {
         id: "install.path".to_owned(),
         group: "Install".to_owned(),
+        label: None,
         status: CheckStatus::Info,
         message: format!("{bin_name} not found on PATH"),
         details: Vec::new(),

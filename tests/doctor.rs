@@ -65,6 +65,7 @@ fn sample_report() -> Report {
     report.add_check(Check {
         id: "install.path".to_owned(),
         group: "Install".to_owned(),
+        label: None,
         status: CheckStatus::Ok,
         message: "/home/alice/.local/bin/app, no other copies on PATH".to_owned(),
         details: Vec::new(),
@@ -74,6 +75,7 @@ fn sample_report() -> Report {
     report.add_check(Check {
         id: "config.keys".to_owned(),
         group: "Config".to_owned(),
+        label: None,
         status: CheckStatus::Warn,
         message: "2 unknown keys".to_owned(),
         details: vec![
@@ -86,6 +88,7 @@ fn sample_report() -> Report {
     report.add_check(Check {
         id: "dependencies.gpg".to_owned(),
         group: "Dependencies".to_owned(),
+        label: None,
         status: CheckStatus::Info,
         message: "Configured signer found; signing not exercised".to_owned(),
         details: Vec::new(),
@@ -95,6 +98,7 @@ fn sample_report() -> Report {
     report.add_check(Check {
         id: "cache.dir".to_owned(),
         group: "Cache".to_owned(),
+        label: None,
         status: CheckStatus::Fail,
         message: "/home/alice/.cache/app is not writable".to_owned(),
         details: Vec::new(),
@@ -107,6 +111,7 @@ fn sample_report() -> Report {
     report.add_check(Check {
         id: "cache.index".to_owned(),
         group: "Cache".to_owned(),
+        label: None,
         status: CheckStatus::Skip,
         message: "needs cache.dir".to_owned(),
         details: Vec::new(),
@@ -237,6 +242,7 @@ fn exit_code_is_zero_when_only_warnings_or_ok_exist() {
     report.add_check(Check {
         id: "install.update".to_owned(),
         group: "Install".to_owned(),
+        label: None,
         status: CheckStatus::Warn,
         message: "newer version available".to_owned(),
         details: Vec::new(),
@@ -420,6 +426,7 @@ fn doctor_check_rows_align_and_wrap_wide_characters_by_columns() {
     report.add_check(Check {
         id: "config.日本語名称".to_owned(),
         group: "Config".to_owned(),
+        label: None,
         status: CheckStatus::Ok,
         message: "ok".to_owned(),
         details: Vec::new(),
@@ -429,6 +436,7 @@ fn doctor_check_rows_align_and_wrap_wide_characters_by_columns() {
     report.add_check(Check {
         id: "config.alpha".to_owned(),
         group: "Config".to_owned(),
+        label: None,
         status: CheckStatus::Ok,
         message: "日本語日本語 日本語日本語".to_owned(),
         details: Vec::new(),
@@ -1044,6 +1052,7 @@ fn control_characters_never_reach_the_terminal_raw() {
     report.add_check(Check {
         id: hostile.to_owned(),
         group: hostile.to_owned(),
+        label: None,
         status: CheckStatus::Warn,
         message: hostile.to_owned(),
         details: vec![hostile.to_owned()],
@@ -1142,4 +1151,40 @@ fn flags_appear_only_when_the_checks_call_for_them() {
         .run(&DoctorArgs::<false, true>::default())
         .expect_err("no --fix");
     assert!(refused.message().contains("--fix"), "{}", refused.message());
+}
+
+#[test]
+fn a_label_renames_the_text_row_and_nothing_else() {
+    let doctor = doctor()
+        .check(
+            CheckSpec::new("rust.binary", "Rust", || {
+                return Ok(Outcome::fail("missing"));
+            })
+            .label("veri-rs executable"),
+        )
+        .check(
+            CheckSpec::new("rust.doctor", "Rust", || return Ok(Outcome::ok("ready")))
+                .needs("rust.binary")
+                .label("backend"),
+        )
+        .check(CheckSpec::new("rust.toolchain", "Rust", || {
+            return Ok(Outcome::ok("stable"));
+        }));
+    let report = collect(&doctor, Options::default());
+
+    let text = render_text(&report, &RenderOptions::plain());
+    for row in [
+        "  fail  veri-rs executable  missing\n",
+        "  skip  backend             needs rust.binary\n",
+        "  ok    toolchain           stable\n",
+    ] {
+        assert!(text.contains(row), "{row:?} in {text}");
+    }
+
+    let json = render_json(&report, &RenderOptions::plain()).expect("JSON");
+    assert!(!json.contains("veri-rs executable"), "{json}");
+    assert!(!json.contains("label"), "{json}");
+    let value: Value = serde_json::from_str(&json).expect("JSON");
+    assert_eq!(value["checks"][0]["id"], "rust.binary");
+    assert_eq!(value["checks"][1]["needs"], "rust.binary");
 }

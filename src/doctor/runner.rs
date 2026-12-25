@@ -136,6 +136,7 @@ impl fmt::Debug for Repair {
 pub struct CheckSpec {
     id: String,
     group: String,
+    label: Option<String>,
     needs: Vec<String>,
     network: bool,
     applicable: Option<Box<dyn Fn() -> bool>>,
@@ -154,12 +155,21 @@ impl CheckSpec {
         return Self {
             id: id.into(),
             group: group.into(),
+            label: None,
             needs: Vec::new(),
             network: false,
             applicable: None,
             run: Box::new(run),
             repair: None,
         };
+    }
+
+    /// Names the check's row in the text report. The id still names it in JSON, in
+    /// [`needs`](CheckSpec::needs) and in repairs.
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        return self;
     }
 
     /// Skips this check unless the check `id` passed, was `info` or only warned.
@@ -198,6 +208,7 @@ impl fmt::Debug for CheckSpec {
             .debug_struct("CheckSpec")
             .field("id", &self.id)
             .field("group", &self.group)
+            .field("label", &self.label)
             .field("needs", &self.needs)
             .field("network", &self.network)
             .field("repair", &self.repair)
@@ -534,6 +545,7 @@ fn row(spec: &CheckSpec, outcome: Outcome) -> Row {
         check: Check {
             id: spec.id.clone(),
             group: spec.group.clone(),
+            label: spec.label.clone(),
             status: outcome.status,
             message: outcome.message,
             details: outcome.details,

@@ -324,6 +324,9 @@ pub struct Check {
     pub id: String,
     /// Display group heading (for example `Install`, `Config`, `Cache`).
     pub group: String,
+    /// Row name in the text report, instead of the shortened id.
+    #[serde(skip)]
+    pub label: Option<String>,
     /// Outcome status of the check.
     pub status: CheckStatus,
     /// Single-line summary message.

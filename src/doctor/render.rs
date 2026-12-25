@@ -384,6 +384,9 @@ fn write_wrapped(out: &mut String, prefix: &str, column: usize, text: &str, widt
 }
 
 fn short_check_name(check: &Check) -> &str {
+    if let Some(label) = &check.label {
+        return label;
+    }
     let group_prefix = format!("{}.", check.group.to_ascii_lowercase());
     if let Some(rest) = check.id.strip_prefix(&group_prefix) {
         if !rest.is_empty() {
