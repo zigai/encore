@@ -59,6 +59,26 @@ fn color_policy_follows_no_color_spec_and_tty_rules() {
 }
 
 #[test]
+fn clicolor_force_turns_color_on_unless_no_color_or_a_dumb_terminal_says_off() {
+    for (variables, terminal, expected) in [
+        (&[("CLICOLOR_FORCE", "1")][..], false, true),
+        (&[("CLICOLOR_FORCE", "0")], false, false),
+        (&[("CLICOLOR_FORCE", "0")], true, true),
+        (&[("CLICOLOR_FORCE", "")], false, false),
+        (&[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")], true, false),
+        (&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")], true, false),
+    ] {
+        let found = color_enabled_with_env(terminal, |key| {
+            return variables
+                .iter()
+                .find(|(name, _)| return *name == key)
+                .map(|(_, value)| return *value);
+        });
+        assert_eq!(found, expected, "{variables:?} terminal={terminal}");
+    }
+}
+
+#[test]
 fn terminal_size_env_fallback_validates_positive_numbers() {
     let mut env = HashMap::new();
     env.insert("COLUMNS", "120");

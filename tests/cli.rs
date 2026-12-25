@@ -9,21 +9,24 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
 
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
-use clap::{Arg, ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Arg, ArgAction, ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use encore::cli::{
     CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, ExitOutput, JsonError,
     ParseOutcome, PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe,
     parse_command_from, parse_from, parse_from_with, prepare, validate_command_tree, write_json,
     write_json_line,
 };
+use encore::version::VersionInfo;
 
 #[derive(Debug, Parser)]
 #[command(name = "demo", version = "1.2.3", about = "Demo CLI tool")]
@@ -1012,13 +1015,13 @@ fn rejected_environment_values_are_not_repeated() {
 
     // Each command has one bad variable or the first one clap reads.
     for (args, variable, argument) in [
-        (&["demo", "sign"][..], "ENCORE_TEST_KEY", "--key <key>"),
+        (&["demo", "sign"][..], "ENCORE_TEST_KEY", "--key <value>"),
         (&["demo", "open"], "ENCORE_TEST_TARGET", "[target]"),
-        (&["demo", "serve"], "ENCORE_TEST_PORT", "--port <port>"),
+        (&["demo", "serve"], "ENCORE_TEST_PORT", "--port <int>"),
         (
             &["demo", "serve", "--port", "1"],
             "ENCORE_TEST_TAGS",
-            "--tags <tags>",
+            "--tags <a|b>",
         ),
     ] {
         let message = format!("invalid value in environment variable {variable} for '{argument}'");
@@ -1315,4 +1318,208 @@ fn a_command_that_refuses_color_gets_none_on_errors() {
             "{text}"
         );
     }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "serve")]
+struct ServeCli {
+    #[command(subcommand)]
+    command: ServeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServeCommand {
+    Start {
+        config: PathBuf,
+
+        #[arg(short, long)]
+        listen_addr: SocketAddr,
+
+        #[arg(long, conflicts_with = "slow")]
+        fast: bool,
+
+        #[arg(short, long)]
+        slow: Option<u32>,
+    },
+    #[command(group(ArgGroup::new("source").required(true).args(["url", "file"])))]
+    Fetch {
+        #[arg(long)]
+        url: Option<String>,
+
+        file: Option<PathBuf>,
+    },
+}
+
+#[test]
+fn errors_name_arguments_as_help_does() {
+    for (args, expected) in [
+        (
+            &["serve", "start"][..],
+            &["\n  --listen-addr <address>", "\n  <config>"][..],
+        ),
+        (
+            &["serve", "start", "c", "--listen-addr", "<LISTEN_ADDR>"],
+            &["invalid value '<LISTEN_ADDR>' for '--listen-addr <address>'"],
+        ),
+        (
+            &["serve", "start", "c", "--listen-addr"],
+            &["a value is required for '--listen-addr <address>'"],
+        ),
+        (
+            &["serve", "start", "c", "--fast", "--slow", "1"],
+            &["'--fast'", "'--slow <int>'"],
+        ),
+        (&["serve", "fetch"], &["\n  <--url <value>|[file]>"]),
+        (
+            &["serve", "start", "c", "<CONFIG>"],
+            &["unexpected argument '<CONFIG>'"],
+        ),
+    ] {
+        let out = exit_output::<ServeCli>(args);
+        let (message, _) = out.stderr.split_once("Usage:").expect("usage");
+        for part in expected {
+            assert!(message.contains(part), "{args:?}: {message}");
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "out")]
+struct OutputCli {
+    #[command(subcommand)]
+    command: OutputCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum OutputCommand {
+    Show {
+        #[arg(short, long, value_parser = ["table", "json"])]
+        output: Option<String>,
+    },
+    Save {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[test]
+fn an_output_flag_selects_json_errors_only_when_it_lists_json() {
+    for spelling in [&["-o", "json"][..], &["--output=json"]] {
+        let args = [&["out", "show"][..], spelling, &["--bogus"]].concat();
+        assert!(reports_json::<OutputCli>(&args), "{args:?}");
+    }
+
+    assert!(!reports_json::<OutputCli>(&[
+        "out", "save", "--output", "json", "--bogus"
+    ]));
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "tool")]
+struct GroupJsonCli {
+    #[command(subcommand)]
+    command: GroupJsonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum GroupJsonCommand {
+    Jobs {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JobCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Wipe,
+}
+
+#[test]
+fn json_on_a_group_counts_when_a_command_below_it_takes_it() {
+    for args in [
+        &["tool", "--json"][..],
+        &["tool", "jobs", "--json"],
+        &["tool", "--json", "jobs"],
+    ] {
+        assert!(reports_json::<GroupJsonCli>(args), "{args:?}");
+    }
+
+    for args in [
+        &["tool", "jobs", "--json=false"][..],
+        &["tool", "jobs", "--", "--json"],
+        &["tool", "--json", "jobs", "wipe"],
+    ] {
+        assert!(!reports_json::<GroupJsonCli>(args), "{args:?}");
+    }
+}
+
+fn prepared_exit(args: &[&str], options: PrepareOptions) -> ExitOutput {
+    return match parse_from_with::<DemoCli, _, _>(args.iter().copied(), options) {
+        ParseOutcome::Exit(out) => out,
+        ParseOutcome::Parsed(parsed) => panic!("expected output for {args:?}, got {parsed:?}"),
+    };
+}
+
+#[test]
+fn with_json_errors_off_json_flags_leave_errors_as_text() {
+    let options = PrepareOptions::new().json_errors(false);
+
+    for args in [
+        &["demo", "inspect", "--json"][..],
+        &["demo", "config", "--json"],
+    ] {
+        let out = prepared_exit(args, options.clone());
+        assert!(
+            serde_json::from_str::<JsonError>(&out.stderr).is_err(),
+            "{args:?}: {}",
+            out.stderr
+        );
+    }
+
+    let version = options.version(VersionInfo::new("9.9.9"));
+    let out = prepared_exit(&["demo", "--version", "--json"], version);
+    let parsed: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON version");
+    assert_eq!(parsed["version"], "9.9.9");
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "lets")]
+struct FlagRootCli {
+    #[arg(long)]
+    schema: bool,
+
+    #[command(subcommand)]
+    command: Option<FlagRootCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum FlagRootCommand {
+    Run,
+}
+
+#[test]
+fn a_flag_action_root_shows_help_bare_and_runs_with_flags_alone() {
+    let options = PrepareOptions::new().flag_action_root(true);
+    let run = |args: &[&str]| {
+        return parse_from_with::<FlagRootCli, _, _>(args.iter().copied(), options.clone());
+    };
+
+    assert!(matches!(
+        run(&["lets", "--schema"]),
+        ParseOutcome::Parsed(FlagRootCli { schema: true, .. })
+    ));
+    let ParseOutcome::Exit(bare) = run(&["lets"]) else {
+        panic!("a bare root ran");
+    };
+    assert_eq!(bare.exit_code, EXIT_USAGE);
+    assert!(bare.stderr.is_empty(), "{}", bare.stderr);
+    assert!(
+        bare.stdout.contains("Usage: lets [command] [flags]"),
+        "{}",
+        bare.stdout
+    );
 }

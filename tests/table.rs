@@ -696,7 +696,7 @@ fn escaped_text_stays_escaped_when_wrapped_listed_or_empty() {
 
 #[cfg(unix)]
 #[test]
-fn stdout_width_is_the_terminal_width_and_unset_when_piped() {
+fn stdout_width_is_the_terminal_width_and_a_positive_columns_when_piped() {
     use std::env;
     use std::fs::File;
     use std::io::{self, Write};
@@ -714,20 +714,24 @@ fn stdout_width_is_the_terminal_width_and_unset_when_piped() {
         return;
     }
 
-    let report = |stdout: Stdio| {
-        let child = Command::new(env::current_exe().expect("test binary"))
+    let report = |stdout: Stdio, columns: Option<&str>| {
+        let mut command = Command::new(env::current_exe().expect("test binary"));
+        command
             .args([
                 "--exact",
-                "stdout_width_is_the_terminal_width_and_unset_when_piped",
+                "stdout_width_is_the_terminal_width_and_a_positive_columns_when_piped",
                 "--nocapture",
             ])
             .env(PROBE, "1")
-            .env("COLUMNS", "33")
+            .env_remove("COLUMNS")
             .env("LINES", "10")
             .stdout(stdout)
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn probe");
+            .stderr(Stdio::piped());
+
+        if let Some(columns) = columns {
+            command.env("COLUMNS", columns);
+        }
+        let child = command.spawn().expect("spawn probe");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || return tx.send(child.wait_with_output()));
         let output = rx
@@ -764,8 +768,17 @@ fn stdout_width_is_the_terminal_width_and_unset_when_piped() {
         )
     };
 
-    assert!(report(terminal.into()).contains("width=Some(57)"));
-    assert!(report(Stdio::piped()).contains("width=None"));
+    assert!(report(terminal.into(), Some("33")).contains("width=Some(57)"));
+    for (columns, width) in [
+        (Some("33"), "width=Some(33)"),
+        (Some("0"), "width=None"),
+        (Some("abc"), "width=None"),
+        (None, "width=None"),
+    ] {
+        let found = report(Stdio::piped(), columns);
+        assert!(found.contains(width), "{columns:?}: {found}");
+    }
+
     drop(controller);
 }
 
@@ -907,4 +920,46 @@ fn records_wrap_totals_and_style_headers_and_dim_values() {
         out,
         format!("\x1b[1mid\x1b[0m: a-rather-long-id\n    entifier-here\n{value}\n{value}")
     );
+}
+
+#[test]
+fn a_long_word_breaks_after_its_last_slash_that_fits() {
+    for (word, lines) in [
+        ("abcdefghijkl", &["abcdefgh", "ijkl"][..]),
+        ("ab/cd/efghij", &["ab/cd/", "efghij"]),
+        ("abcdefghij/kl", &["abcdefgh", "ij/kl"]),
+        ("/abcdefghij", &["/abcdefg", "hij"]),
+        ("/abc/defghij", &["/abc/", "defghij"]),
+    ] {
+        let table = Table::new(vec![Column::left("v").wrap().min_width(8)]).row([word]);
+        let rendered = table.render_with(TableOptions::new().max_width(Some(8)));
+        let shown: Vec<&str> = rendered.lines().skip(2).collect();
+        assert_eq!(shown, lines, "{word}");
+    }
+}
+
+#[test]
+fn middle_truncation_keeps_both_ends_within_the_width() {
+    for (value, width, shown) in [
+        ("abcdefghij", 7, "abc…hij"),
+        ("abcdefghij", 6, "abc…ij"),
+        ("abcdefghij", 1, "…"),
+        ("abcdefghij", 0, ""),
+        ("一二三四五", 7, "一…四五"),
+        ("一二三四五", 6, "一…五"),
+        ("一二三四五", 2, "…"),
+        (
+            "\x1b[31mabcdefghij\x1b[0m",
+            5,
+            "\x1b[31mab\x1b[0m…\x1b[31mij\x1b[0m",
+        ),
+    ] {
+        let column = Column::left("v")
+            .truncate_middle()
+            .min_width(0)
+            .max_width(width);
+        let table = Table::new(vec![column]).row([value]);
+        let rendered = table.render_with(TableOptions::new().max_width(Some(80)));
+        assert_eq!(rendered.lines().nth(2), Some(shown), "{value:?} at {width}");
+    }
 }

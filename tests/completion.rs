@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, Command};
 use encore::cli::{
     self, EXIT_ERROR, EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, PrepareOptions,
 };
-use encore::completion::Completion;
+use encore::completion::{Completion, Shell};
 use tempfile::TempDir;
 
 const SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
@@ -353,4 +353,50 @@ fn the_contract_accepts_encores_completion_and_reports_a_conflict() {
         .allow(Rule::Version)
         .allow(Rule::Completion)
         .assert();
+}
+
+#[test]
+fn the_offered_shells_get_a_script_and_others_an_error() {
+    let shells = [Shell::Bash, Shell::PowerShell, Shell::Elvish];
+    for style in [Completion::Command, Completion::Flag] {
+        let mut options = PrepareOptions::new().completion_shells(&shells);
+        options.completion = Some(style);
+        let request = match style {
+            Completion::Command => "completion",
+            Completion::Flag => "--completion",
+        };
+        let run = |shell: &str| {
+            let args = ["sample-tool", request, shell];
+            return match cli::parse_command_from_with(sample(), args, options.clone()) {
+                ParseOutcome::Exit(output) => output,
+                ParseOutcome::Parsed(matches) => panic!("{shell} ran the app: {matches:?}"),
+            };
+        };
+
+        for (shell, mark) in [
+            ("bash", "complete -F"),
+            ("powershell", "Register-ArgumentCompleter"),
+            ("elvish", "edit:completion:arg-completer"),
+        ] {
+            let output = run(shell);
+            assert_eq!(output.exit_code, EXIT_OK, "{shell}: {}", output.stderr);
+            assert!(output.stdout.contains(mark), "{shell}: {}", output.stdout);
+            assert!(
+                !output.stdout.contains("secret"),
+                "{shell}: {}",
+                output.stdout
+            );
+        }
+
+        let refused = run("fish");
+        assert_eq!(refused.exit_code, EXIT_USAGE, "{}", refused.stdout);
+        assert!(refused.stdout.is_empty(), "{}", refused.stdout);
+    }
+
+    let output = parse(
+        sample(),
+        Completion::Command,
+        "sample-tool completion powershell",
+    );
+    assert_eq!(output.exit_code, EXIT_USAGE, "{}", output.stdout);
 }

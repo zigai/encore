@@ -19,6 +19,8 @@ use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+#[cfg(windows)]
+use crossterm::terminal::size;
 use thiserror::Error;
 
 #[cfg(all(unix, panic = "abort"))]
@@ -56,8 +58,9 @@ fn count(counts: &[AtomicUsize; 2], stream: Stream) -> Option<&AtomicUsize> {
 
 /// Determines whether ANSI color output should be enabled for the current environment.
 ///
-/// Honors `NO_COLOR != ""` (per `no-color.org`), `NOCOLOR != ""`, `TERM != "dumb"`,
-/// and requires `is_tty` to be `true`.
+/// A non-empty `NO_COLOR` (per `no-color.org`) or `NOCOLOR`, or `TERM=dumb`, turns
+/// color off. Otherwise a `CLICOLOR_FORCE` that is not empty or `0` turns it on, and
+/// without one it follows `is_tty`.
 #[must_use]
 pub fn color_enabled(is_tty: bool) -> bool {
     return color_enabled_with_env(is_tty, |key| {
@@ -72,10 +75,6 @@ where
     F: FnMut(&str) -> Option<V>,
     V: AsRef<OsStr>,
 {
-    if !is_tty {
-        return false;
-    }
-
     if let Some(val) = get_env("NO_COLOR") {
         if !val.as_ref().is_empty() {
             return false;
@@ -94,7 +93,10 @@ where
         }
     }
 
-    return true;
+    let forced = get_env("CLICOLOR_FORCE")
+        .is_some_and(|val| return !val.as_ref().is_empty() && val.as_ref() != OsStr::new("0"));
+
+    return forced || is_tty;
 }
 
 /// Escapes control characters so untrusted text can be printed to a terminal.
@@ -175,12 +177,16 @@ pub(crate) fn push_escaped(out: &mut String, ch: char) {
 
 /// Queries the current terminal dimensions as `(columns, rows)`.
 ///
-/// On Unix, queries `TIOCGWINSZ` on standard output first and falls back to the
-/// `COLUMNS` and `LINES` environment variables.
+/// Asks the terminal on standard output (`TIOCGWINSZ`), or the console on Windows,
+/// first and falls back to the `COLUMNS` and `LINES` environment variables.
 #[must_use]
 pub fn terminal_size() -> Option<(u16, u16)> {
     #[cfg(unix)]
     if let Some(size) = tty::window_size(&io::stdout()) {
+        return Some(size);
+    }
+    #[cfg(windows)]
+    if let Some(size) = console_size() {
         return Some(size);
     }
 
@@ -189,11 +195,15 @@ pub fn terminal_size() -> Option<(u16, u16)> {
     });
 }
 
-/// Queries the current terminal height in rows (`TIOCGWINSZ` first, `$LINES` fallback).
+/// Queries the current terminal height in rows (the terminal first, `$LINES` fallback).
 #[must_use]
 pub fn terminal_height() -> Option<u16> {
     #[cfg(unix)]
     if let Some((_, rows)) = tty::window_size(&io::stdout()) {
+        return Some(rows);
+    }
+    #[cfg(windows)]
+    if let Some((_, rows)) = console_size() {
         return Some(rows);
     }
 
@@ -224,7 +234,14 @@ where
     return parse_positive_u16(get_env("LINES").as_ref().map(AsRef::as_ref));
 }
 
-fn parse_positive_u16(value: Option<&OsStr>) -> Option<u16> {
+#[cfg(windows)]
+pub(crate) fn console_size() -> Option<(u16, u16)> {
+    return size()
+        .ok()
+        .filter(|&(columns, rows)| return columns > 0 && rows > 0);
+}
+
+pub(crate) fn parse_positive_u16(value: Option<&OsStr>) -> Option<u16> {
     let text = value?.to_str()?;
     let parsed: u16 = text.trim().parse().ok()?;
 

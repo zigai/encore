@@ -265,7 +265,9 @@ fn draw(out: &mut impl Write, glyph: Option<&str>, message: &str) {
 fn columns() -> usize {
     #[cfg(unix)]
     let size = tty::window_size(&io::stderr());
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let size = term::console_size();
+    #[cfg(not(any(unix, windows)))]
     let size = None;
 
     let size = size.or_else(|| return term::terminal_size_from_env(|key| return env::var_os(key)));

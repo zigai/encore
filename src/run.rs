@@ -24,7 +24,7 @@ use crate::cli::{
     EXIT_USAGE, Invocation, JsonError, ParseOutcome, PrepareOptions,
 };
 #[cfg(feature = "completion")]
-use crate::completion::Completion;
+use crate::completion::{Completion, Shell};
 #[cfg(feature = "logs")]
 use crate::logs;
 pub use crate::signal::{BrokenPipePolicy, Shutdown, Signal};
@@ -51,6 +51,7 @@ pub struct Failure {
     pretty: Option<String>,
     silent: bool,
     usage: bool,
+    broken_pipe: bool,
     source: Option<BoxError>,
 }
 
@@ -66,6 +67,7 @@ impl Failure {
             pretty: None,
             silent: false,
             usage: false,
+            broken_pipe: false,
             source: None,
         };
     }
@@ -96,10 +98,22 @@ impl Failure {
     #[must_use]
     pub fn from_error<E: Into<BoxError>>(error: E) -> Self {
         let error = error.into();
+        return Self::from_chain(error.as_ref()).source(error);
+    }
+
+    /// Does what [`Failure::from_error`] does with a borrowed error, without keeping it,
+    /// so [`Failure::source_error`] returns `None`.
+    ///
+    /// For wrappers such as `anyhow::Error` and `miette::Report`, which hide the type of
+    /// their error once boxed: pass `error.as_ref()`.
+    #[must_use]
+    pub fn from_chain(error: &(dyn Error + 'static)) -> Self {
         let mut message = String::new();
         let mut usage = false;
+        let mut broken_pipe = false;
 
-        for cause in causes(error.as_ref()) {
+        for cause in iter::successors(Some(error), |&cause| return cause.source()) {
+            broken_pipe |= is_broken_pipe(cause);
             usage |= matches!(
                 cause.downcast_ref::<ConfirmError>(),
                 Some(ConfirmError::NonInteractive)
@@ -122,12 +136,13 @@ impl Failure {
             }
         }
 
-        let failure = if usage {
+        let mut failure = if usage {
             Self::usage(message)
         } else {
             Self::new(message)
         };
-        return failure.source(error);
+        failure.broken_pipe = broken_pipe;
+        return failure;
     }
 
     /// Sets the JSON error code.
@@ -182,34 +197,32 @@ impl Failure {
     }
 
     fn is_broken_pipe(&self) -> bool {
-        let Some(source) = self.source.as_deref() else {
-            return false;
-        };
-        return causes(source).any(|cause| {
-            let kind = cause
-                .downcast_ref::<io::Error>()
-                .map(io::Error::kind)
-                .or_else(|| {
-                    return cause
-                        .downcast_ref::<serde_json::Error>()
-                        .and_then(serde_json::Error::io_error_kind);
-                });
-            return kind == Some(io::ErrorKind::BrokenPipe);
-        });
+        let mut causes = iter::successors(
+            self.source
+                .as_deref()
+                .map(|source| return source as &(dyn Error + 'static)),
+            |&cause| return cause.source(),
+        );
+        return self.broken_pipe || causes.any(is_broken_pipe);
     }
+}
+
+fn is_broken_pipe(cause: &(dyn Error + 'static)) -> bool {
+    let kind = cause
+        .downcast_ref::<io::Error>()
+        .map(io::Error::kind)
+        .or_else(|| {
+            return cause
+                .downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind);
+        });
+    return kind == Some(io::ErrorKind::BrokenPipe);
 }
 
 impl<E: Error + Send + Sync + 'static> From<E> for Failure {
     fn from(error: E) -> Self {
         return Self::from_error(error);
     }
-}
-
-fn causes<'error>(
-    error: &'error (dyn Error + Send + Sync + 'static),
-) -> impl Iterator<Item = &'error (dyn Error + 'static)> {
-    let first: &(dyn Error + 'static) = error;
-    return iter::successors(Some(first), |&cause| return cause.source());
 }
 
 /// What a handler can ask of the runner.
@@ -317,6 +330,41 @@ impl<T, E> App<T, E> {
         return self;
     }
 
+    /// Lets the root command run with flags alone, while a root without any argument
+    /// prints its help and exits `2`.
+    #[must_use]
+    pub const fn flag_action_root(mut self) -> Self {
+        self.options.flag_action_root = true;
+        return self;
+    }
+
+    /// Sets whether `--json`, `--format json`, `--output json`, or their environment
+    /// variables and defaults, make errors JSON. It is on by default.
+    #[must_use]
+    pub const fn json_errors(mut self, enabled: bool) -> Self {
+        self.options.json_errors = enabled;
+        return self;
+    }
+
+    /// Lists the named root commands under `title` in help. Call it once per heading.
+    #[must_use]
+    pub fn command_heading<I, S>(mut self, title: impl Into<String>, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.options = self.options.command_heading(title, names);
+        return self;
+    }
+
+    /// Sets the shells that [`App::completion`] offers, instead of Bash, Zsh and Fish.
+    #[cfg(feature = "completion")]
+    #[must_use]
+    pub fn completion_shells(mut self, shells: &[Shell]) -> Self {
+        self.options = self.options.completion_shells(shells);
+        return self;
+    }
+
     /// Offers shell completion scripts as a command or a flag.
     #[cfg(feature = "completion")]
     #[must_use]
@@ -335,6 +383,10 @@ impl<T, E> App<T, E> {
 
     /// Converts the handler's errors with `convert`, for error types such as
     /// `anyhow::Error` that cannot convert into [`Failure`] themselves.
+    ///
+    /// Such a wrapper boxed by [`Failure::from_error`] hides the type of its error, so
+    /// a refused prompt or a broken pipe is missed. Use
+    /// `Failure::from_chain(error.as_ref())`.
     #[must_use]
     pub fn map_error<N>(self, convert: fn(N) -> Failure) -> App<T, N> {
         return App {

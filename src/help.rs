@@ -29,11 +29,12 @@ const NEXT_LINE_COLUMN: usize = 10;
 const INLINE_CHOICES: usize = 4;
 const INLINE_CHOICES_WIDTH: usize = 32;
 const GENERATED_HELP_ABOUT: &str = "Show help for a command";
+const USAGE_PREFIX: &str = "Usage: ";
 
 /// The help of the last command in `chain`, the same for every way of asking for it.
 ///
 /// A command with its own help text or template keeps Clap's rendering.
-pub(crate) fn render(chain: &[&Command]) -> String {
+pub(crate) fn render(chain: &[&Command], headings: &[(String, Vec<String>)]) -> String {
     let Some((&command, ancestors)) = chain.split_last() else {
         return String::new();
     };
@@ -47,8 +48,37 @@ pub(crate) fn render(chain: &[&Command]) -> String {
         color: color_enabled(terminal)
             && command.get_color() != ColorChoice::Never
             && !command.is_disable_colored_help_set(),
+        headings,
     };
 
+    return page.render(chain, ancestors, command);
+}
+
+/// What [`render`] prints on a terminal `width` columns wide, without color.
+pub(crate) fn render_plain(
+    chain: &[&Command],
+    headings: &[(String, Vec<String>)],
+    width: usize,
+) -> String {
+    let Some((&command, ancestors)) = chain.split_last() else {
+        return String::new();
+    };
+    if is_custom_help(command) {
+        let mut sized = chain.to_vec();
+        let root = sized
+            .first()
+            .map(|&root| return root.clone().term_width(width));
+        if let Some((root, first)) = root.as_ref().zip(sized.first_mut()) {
+            *first = root;
+        }
+        return clap_help(&sized, &command.clone().term_width(width));
+    }
+
+    let page = Page {
+        width: width.saturating_sub(1),
+        color: false,
+        headings,
+    };
     return page.render(chain, ancestors, command);
 }
 
@@ -60,7 +90,16 @@ pub(crate) fn usage(chain: &[&Command]) -> String {
     if let Some(custom) = custom_usage(command) {
         return custom;
     }
-    return format!("Usage: {}", usage_line(chain));
+    return usage_text(chain);
+}
+
+// Every form of the command, one a line, aligned under the first.
+fn usage_text(chain: &[&Command]) -> String {
+    let indent = " ".repeat(USAGE_PREFIX.len());
+    return format!(
+        "{USAGE_PREFIX}{}",
+        usage_forms(chain).join(&format!("\n{indent}"))
+    );
 }
 
 // Clap has no getter for these settings, so each one is cleared on a copy to see
@@ -383,9 +422,10 @@ fn ends_flags(arg: &Arg) -> bool {
     return arg.is_last_set() || arg.is_trailing_var_arg_set();
 }
 
-fn usage_line(chain: &[&Command]) -> String {
+// A command whose arguments exclude its subcommands has a form for each.
+fn usage_forms(chain: &[&Command]) -> Vec<String> {
     let Some((&command, ancestors)) = chain.split_last() else {
-        return String::new();
+        return Vec::new();
     };
     let mut parts = Vec::new();
 
@@ -406,8 +446,12 @@ fn usage_line(chain: &[&Command]) -> String {
 
     if is_generated_help(ancestors.last(), command) {
         parts.push("[command]...".to_owned());
-        return parts.join(" ");
+        return vec![parts.join(" ")];
     }
+
+    let split = command.is_args_conflicts_with_subcommands_set() && has_listed_subcommands(command);
+    let name = command.get_subcommand_value_name().unwrap_or("command");
+    let subcommand_form = split.then(|| return format!("{} <{name}>", parts.join(" ")));
 
     parts.extend(required_parts(command, ancestors));
 
@@ -426,8 +470,7 @@ fn usage_line(chain: &[&Command]) -> String {
         .partition(|arg| return ends_flags(arg));
     parts.extend(positionals.into_iter().map(positional_label));
 
-    if has_listed_subcommands(command) {
-        let name = command.get_subcommand_value_name().unwrap_or("command");
+    if !split && has_listed_subcommands(command) {
         parts.push(if command.is_subcommand_required_set() {
             format!("<{name}>")
         } else {
@@ -446,7 +489,33 @@ fn usage_line(chain: &[&Command]) -> String {
     }
     parts.extend(trailing.into_iter().map(positional_label));
 
-    return parts.join(" ");
+    return iter::once(parts.join(" ")).chain(subcommand_form).collect();
+}
+
+// How an argument is named where only its long flag is wanted, as in a usage line.
+pub(crate) fn argument_label(arg: &Arg) -> String {
+    if arg.is_positional() {
+        return positional_label(arg);
+    }
+    let label = flag_label(arg, "");
+    if arg.get_long().is_some() && arg.get_short().is_some() {
+        return label
+            .split_once(", ")
+            .map_or_else(|| return label.clone(), |(_, long)| return long.to_owned());
+    }
+    return label;
+}
+
+// A required group of which one member has to be given.
+pub(crate) fn group_label(members: &[&Arg]) -> String {
+    let labels: Vec<String> = members
+        .iter()
+        .map(|arg| return argument_label(arg))
+        .collect();
+    return match labels.as_slice() {
+        [only] => only.clone(),
+        _ => format!("<{}>", labels.join("|")),
+    };
 }
 
 fn required_group_members(command: &Command) -> Vec<&clap::Id> {
@@ -460,18 +529,6 @@ fn required_group_members(command: &Command) -> Vec<&clap::Id> {
 // Required flags, then required groups, then required positionals.
 fn required_parts(command: &Command, ancestors: &[&Command]) -> Vec<String> {
     let grouped = required_group_members(command);
-    let usage_label = |arg: &Arg| {
-        if arg.is_positional() {
-            return positional_label(arg);
-        }
-        let label = flag_label(arg, "");
-        if arg.get_long().is_some() && arg.get_short().is_some() {
-            return label
-                .split_once(", ")
-                .map_or_else(|| return label.clone(), |(_, long)| return long.to_owned());
-        }
-        return label;
-    };
     let required = |arg: &&Arg| {
         return arg.is_required_set()
             && !is_hidden(arg)
@@ -483,25 +540,22 @@ fn required_parts(command: &Command, ancestors: &[&Command]) -> Vec<String> {
         .get_arguments()
         .filter(required)
         .filter(|arg| return !arg.is_positional())
-        .map(usage_label)
+        .map(argument_label)
         .collect();
 
     for group in command.get_groups().filter(|group| {
         return group.is_required_set();
     }) {
-        let members: Vec<String> = group
+        let members: Vec<&Arg> = group
             .get_args()
             .filter_map(|id| {
                 return command
                     .get_arguments()
                     .find(|arg| return arg.get_id() == id && !is_hidden(arg));
             })
-            .map(usage_label)
             .collect();
-        match members.as_slice() {
-            [] => {}
-            [only] => parts.push(only.clone()),
-            _ => parts.push(format!("<{}>", members.join("|"))),
+        if !members.is_empty() {
+            parts.push(group_label(&members));
         }
     }
 
@@ -510,7 +564,7 @@ fn required_parts(command: &Command, ancestors: &[&Command]) -> Vec<String> {
         .filter(|arg| return required(arg) && !ends_flags(arg))
         .collect();
     positionals.sort_by_key(|arg| return arg.get_index());
-    parts.extend(positionals.into_iter().map(usage_label));
+    parts.extend(positionals.into_iter().map(argument_label));
     return parts;
 }
 
@@ -689,7 +743,8 @@ fn shorten_home(value: &str, home: &str) -> String {
     return out;
 }
 
-fn command_rows(command: &Command) -> Vec<Row> {
+// The listed subcommands with their names, in the order help shows them.
+fn command_rows(command: &Command) -> Vec<(&str, Row)> {
     let generated = !command.is_disable_help_subcommand_set();
     let mut listed: Vec<&Command> = command
         .get_subcommands()
@@ -726,13 +781,63 @@ fn command_rows(command: &Command) -> Vec<Row> {
                     |about| return about.ansi().to_string(),
                 )
             };
-            return Row {
+            let row = Row {
                 label: command_label(sub),
                 text,
                 next_line: command.is_next_line_help_set(),
                 ..Row::default()
             };
+            return (sub.get_name(), row);
         })
+        .collect();
+}
+
+// The commands under their headings, which keep the order the app added them in and
+// stand before or after the rest by where their first command is.
+fn command_sections(command: &Command, headings: &[(String, Vec<String>)]) -> Vec<Section> {
+    let title = command.get_subcommand_help_heading().unwrap_or("Commands");
+    let mut rest = Section::new(title);
+    let mut rest_first = None;
+    let mut headed: Vec<(Option<usize>, Section)> = Vec::new();
+
+    for (title, _) in headings {
+        let section = Section::new(title);
+        if !headed
+            .iter()
+            .any(|(_, other)| return other.title == section.title)
+        {
+            headed.push((None, section));
+        }
+    }
+
+    for (position, (name, row)) in command_rows(command).into_iter().enumerate() {
+        let heading = headings
+            .iter()
+            .find(|(_, names)| return names.iter().any(|other| return other == name))
+            .map(|(title, _)| return Section::new(title).title);
+        let found = heading.and_then(|title| {
+            return headed
+                .iter_mut()
+                .find(|(_, section)| return section.title == title);
+        });
+        if let Some((first, section)) = found {
+            first.get_or_insert(position);
+            section.rows.push(row);
+        } else {
+            rest_first.get_or_insert(position);
+            rest.rows.push(row);
+        }
+    }
+
+    let (before, after): (Vec<_>, Vec<_>) = headed.into_iter().partition(|(first, _)| {
+        return rest_first.is_none_or(|rest| return first.is_some_and(|first| return first < rest));
+    });
+
+    return before
+        .into_iter()
+        .map(|(_, section)| return section)
+        .chain(iter::once(rest))
+        .chain(after.into_iter().map(|(_, section)| return section))
         .collect();
 }
 
@@ -747,7 +852,11 @@ fn help_and_version_last(arg: &Arg) -> u8 {
     return 0;
 }
 
-fn sections(command: &Command, ancestors: &[&Command]) -> Vec<Section> {
+fn sections(
+    command: &Command,
+    ancestors: &[&Command],
+    command_headings: &[(String, Vec<String>)],
+) -> Vec<Section> {
     let mut args: Vec<&Arg> = command
         .get_arguments()
         .filter(|arg| return !is_hidden(arg))
@@ -780,14 +889,20 @@ fn sections(command: &Command, ancestors: &[&Command]) -> Vec<Section> {
     });
 
     let mut arguments = Section::new("Arguments");
-    let commands_heading = command.get_subcommand_help_heading().unwrap_or("Commands");
-    let mut commands = Section::new(commands_heading);
     let mut flags = Section::new("Flags");
     let mut global = Section::new("Global Flags");
 
-    if has_listed_subcommands(command) {
-        commands.rows = command_rows(command);
-    }
+    // Command headings are for the root alone.
+    let command_headings = if ancestors.is_empty() {
+        command_headings
+    } else {
+        &[]
+    };
+    let commands = if has_listed_subcommands(command) {
+        command_sections(command, command_headings)
+    } else {
+        Vec::new()
+    };
 
     for arg in args {
         let label = if arg.is_positional() {
@@ -824,8 +939,9 @@ fn sections(command: &Command, ancestors: &[&Command]) -> Vec<Section> {
         }
     }
 
-    return [arguments, commands, flags]
-        .into_iter()
+    return iter::once(arguments)
+        .chain(commands)
+        .chain(iter::once(flags))
         .chain(headings)
         .chain(iter::once(global))
         .filter(|section| return !section.rows.is_empty())
@@ -874,6 +990,7 @@ fn layout(text: &str, notes: &[String], width: usize) -> Vec<String> {
             }
             _ => out.extend(wrap(note, width)),
         }
+
         joins = true;
     }
     return out;
@@ -906,12 +1023,13 @@ fn row_lines(row: &Row, width: usize) -> Vec<String> {
     return lines;
 }
 
-struct Page {
+struct Page<'app> {
     width: usize,
     color: bool,
+    headings: &'app [(String, Vec<String>)],
 }
 
-impl Page {
+impl Page<'_> {
     fn bold(&self, text: &str) -> String {
         if self.color && !text.is_empty() {
             return format!("\x1b[1m{text}\x1b[0m");
@@ -950,16 +1068,14 @@ impl Page {
             blocks.push(layout(&text, &[], self.width).join("\n"));
         }
 
-        let usage = custom_usage(command).unwrap_or_else(|| {
-            return format!("Usage: {}", usage_line(chain));
-        });
+        let usage = custom_usage(command).unwrap_or_else(|| return usage_text(chain));
         blocks.push(usage.strip_prefix("Usage:").map_or_else(
             || return usage.clone(),
             |rest| return format!("{}{rest}", self.bold("Usage:")),
         ));
 
         if !generated {
-            self.push_sections(&sections(command, ancestors), &mut blocks);
+            self.push_sections(&sections(command, ancestors, self.headings), &mut blocks);
         }
 
         let after = command

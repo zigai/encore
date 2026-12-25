@@ -800,3 +800,66 @@ fn a_doctor_flag_written_by_the_app_still_may_not_shadow_a_global_one() {
 
     assert_only(&found, Rule::ShadowedGlobalFlag, "app doctor");
 }
+
+#[test]
+fn an_app_with_json_errors_off_is_not_asked_for_json_errors() {
+    App::command(app().arg(switch("json")).subcommand(command("list")))
+        .version(VersionInfo::new("1.0.0"))
+        .json_errors(false)
+        .contract()
+        .assert();
+}
+
+#[test]
+fn a_flag_action_root_passes_the_contract() {
+    Contract::new(|| {
+        return app()
+            .arg(switch("json"))
+            .arg(switch("schema"))
+            .subcommand(command("list"));
+    })
+    .prepare_options(PrepareOptions::new().flag_action_root(true))
+    .assert();
+}
+
+fn many_commands() -> Command {
+    let names = [
+        "add", "build", "check", "clean", "copy", "diff", "edit", "fetch", "find", "init", "list",
+        "move", "open", "pack", "pull", "push", "show", "sort", "sync", "test",
+    ];
+    let mut root = app();
+    for name in names {
+        root = root.subcommand(command(name));
+    }
+    return root;
+}
+
+#[test]
+fn command_headings_keep_the_order_within_each_section() {
+    Contract::new(many_commands)
+        .prepare_options(
+            PrepareOptions::new()
+                .command_heading("Network", ["fetch", "push"])
+                .command_heading("Files", ["add", "copy", "move"]),
+        )
+        .assert();
+}
+
+#[test]
+fn a_command_heading_is_checked_for_unknown_names_and_the_heading_rules() {
+    let found = Contract::new(many_commands)
+        .prepare_options(PrepareOptions::new().command_heading("Network", ["fetch", "gone"]))
+        .check()
+        .err()
+        .unwrap_or_default();
+    assert_only(&found, Rule::HeadingCommands, "app");
+    assert!(found[0].message().contains("'gone'"), "{found:?}");
+
+    let short = || return app().subcommand(command("list"));
+    let found = Contract::new(short)
+        .prepare_options(PrepareOptions::new().command_heading("Network", ["list"]))
+        .check()
+        .err()
+        .unwrap_or_default();
+    assert_only(&found, Rule::CommandHeading, "app");
+}

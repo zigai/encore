@@ -10,12 +10,12 @@ use std::ops::ControlFlow;
 use std::ptr;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command, Parser};
+use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command, Id, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(feature = "completion")]
-use crate::completion::{self, Completion};
+use crate::completion::{self, Completion, Shell};
 use crate::help;
 use crate::term::{color_enabled, escape_bidi, escape_controls};
 use crate::version::VersionInfo;
@@ -44,18 +44,37 @@ pub const CODE_MISSING_SUBCOMMAND: &str = "missing_subcommand";
 /// JSON error code for a failure inside the program itself.
 pub const CODE_INTERNAL_ERROR: &str = "internal_error";
 
+const HOVER_WIDTH: usize = 80;
+
 /// Options controlling how [`prepare_with`] normalizes a [`Command`] tree.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareOptions {
     /// When `true`, the root command keeps `subcommand_required(false)` and
     /// `arg_required_else_help(false)` so bare invocation can run a default action.
     pub default_action_root: bool,
+    /// When `true`, the root command runs with flags alone, while a root without any
+    /// argument prints its help and exits `2`.
+    pub flag_action_root: bool,
+    /// Whether the command line, environment and defaults can make errors JSON.
+    /// `true` by default.
+    pub json_errors: bool,
+    /// Titles of root command headings with the commands under each.
+    pub command_headings: Vec<(String, Vec<String>)>,
     /// Version of the root command, which adds `-V` and `--version` to it.
     pub version: Option<VersionInfo>,
     /// Offers shell completion scripts, which encore's parse functions and runner
     /// answer.
     #[cfg(feature = "completion")]
     pub completion: Option<Completion>,
+    /// The shells `completion` offers; empty stands for Bash, Zsh and Fish.
+    #[cfg(feature = "completion")]
+    pub completion_shells: Vec<Shell>,
+}
+
+impl Default for PrepareOptions {
+    fn default() -> Self {
+        return Self::new();
+    }
 }
 
 impl PrepareOptions {
@@ -64,9 +83,14 @@ impl PrepareOptions {
     pub const fn new() -> Self {
         return Self {
             default_action_root: false,
+            flag_action_root: false,
+            json_errors: true,
+            command_headings: Vec::new(),
             version: None,
             #[cfg(feature = "completion")]
             completion: None,
+            #[cfg(feature = "completion")]
+            completion_shells: Vec::new(),
         };
     }
 
@@ -74,6 +98,42 @@ impl PrepareOptions {
     #[must_use]
     pub const fn default_action_root(mut self, enabled: bool) -> Self {
         self.default_action_root = enabled;
+        return self;
+    }
+
+    /// Configures whether the root command runs with flags alone and shows help
+    /// without any argument.
+    #[must_use]
+    pub const fn flag_action_root(mut self, enabled: bool) -> Self {
+        self.flag_action_root = enabled;
+        return self;
+    }
+
+    /// Sets whether `--json`, `--format json`, `--output json`, or their environment
+    /// variables and defaults, make errors JSON.
+    #[must_use]
+    pub const fn json_errors(mut self, enabled: bool) -> Self {
+        self.json_errors = enabled;
+        return self;
+    }
+
+    /// Lists the named root commands under `title` in help. Call it once per heading.
+    #[must_use]
+    pub fn command_heading<I, S>(mut self, title: impl Into<String>, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names = names.into_iter().map(Into::into).collect();
+        self.command_headings.push((title.into(), names));
+        return self;
+    }
+
+    /// Sets the shells that `completion` offers.
+    #[cfg(feature = "completion")]
+    #[must_use]
+    pub fn completion_shells(mut self, shells: &[Shell]) -> Self {
+        self.completion_shells = shells.to_vec();
         return self;
     }
 
@@ -108,7 +168,7 @@ pub fn prepare_with(cmd: Command, opts: PrepareOptions) -> Command {
 
     #[cfg(feature = "completion")]
     if let Some(style) = opts.completion {
-        return completion::offer(prepared, style);
+        return completion::offer(prepared, style, &opts.completion_shells);
     }
     return prepared;
 }
@@ -120,7 +180,7 @@ fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
     if has_subcommands {
         let runs_bare = cmd.is_subcommand_negates_reqs_set();
 
-        if runs_bare || is_root && opts.default_action_root {
+        if runs_bare || is_root && (opts.default_action_root || opts.flag_action_root) {
             cmd = cmd.subcommand_required(false).arg_required_else_help(false);
         } else {
             cmd = cmd.subcommand_required(true).arg_required_else_help(true);
@@ -157,6 +217,37 @@ fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
     return cmd.mut_args(|arg| {
         return arg.hide_env_values(true);
     });
+}
+
+/// The help of the command at `path`, as `<app> <path> --help` prints it on a terminal
+/// `width` columns wide, or 80 without one, always without color.
+///
+/// `path` holds the command names or aliases below the root. Returns `None` when there
+/// is no such command.
+#[must_use]
+pub fn render_help(
+    command: &Command,
+    path: &[&str],
+    options: PrepareOptions,
+    width: Option<usize>,
+) -> Option<String> {
+    let headings = options.command_headings.clone();
+    let mut built = prepare_with(command.clone(), options);
+    built.build();
+
+    let mut chain = vec![&built];
+    let mut current = &built;
+
+    for name in path {
+        current = find_subcommand(current, name)?;
+        chain.push(current);
+    }
+
+    return Some(help::render_plain(
+        &chain,
+        &headings,
+        width.unwrap_or(HOVER_WIDTH),
+    ));
 }
 
 /// Structural invariant violations detected across a [`Command`] tree.
@@ -614,13 +705,19 @@ pub(crate) fn parse_invocation<T>(
     let version = opts.version.clone();
     #[cfg(feature = "completion")]
     let style = opts.completion;
+    #[cfg(feature = "completion")]
+    let shells = opts.completion_shells.clone();
+    let headings = opts.command_headings.clone();
+    let flag_action_root = opts.flag_action_root;
+    let json_errors = opts.json_errors;
     let cmd = prepare_with(cmd, opts);
 
     let mut built = cmd.clone();
     built.build();
-    let scan = scan_command_args(&built, args);
+    let mut scan = scan_command_args(&built, args, &headings);
+    scan.json_errors = json_errors && scan.json_mode;
 
-    let json = scan.json_mode;
+    let json = scan.json_errors;
     let color = styled
         && built.get_color() != ColorChoice::Never
         && color_enabled(io::stderr().is_terminal());
@@ -634,19 +731,22 @@ pub(crate) fn parse_invocation<T>(
 
     #[cfg(feature = "completion")]
     let completed = style.and_then(|style| {
-        return completion_output(&cmd, args, style, &scan, version.as_ref(), color);
+        return completion_output(&cmd, args, (style, &shells), &scan, version.as_ref(), color);
     });
     #[cfg(not(feature = "completion"))]
     let completed = None;
+    let bare_root = flag_action_root && args.len() <= usize::from(!built.is_no_binary_name_set());
 
-    let outcome = if let Some(output) = completed {
+    let outcome = if bare_root {
+        ParseOutcome::Exit(missing_output(&scan, "No subcommand or flag given"))
+    } else if let Some(output) = completed {
         ParseOutcome::Exit(output)
     } else if scan.asks_help_of_help_topic {
-        ParseOutcome::Exit(help_output(&scan.help_chain, EXIT_OK))
+        ParseOutcome::Exit(help_output(&scan.help_chain, scan.headings, EXIT_OK))
     } else {
         match cmd.try_get_matches_from(args).and_then(extract) {
             Ok(parsed) => ParseOutcome::Parsed(parsed),
-            Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref(), color)),
+            Err(err) => ParseOutcome::Exit(format_clap_error(&scan, err, version.as_ref(), color)),
         }
     };
 
@@ -665,13 +765,13 @@ pub(crate) fn parse_invocation<T>(
 fn completion_output(
     cmd: &Command,
     args: &[OsString],
-    style: Completion,
+    (style, shells): (Completion, &[Shell]),
     scan: &CommandScan<'_>,
     version: Option<&VersionInfo>,
     color: bool,
 ) -> Option<ExitOutput> {
     if let Some(message) = completion::conflict(cmd, style) {
-        let stderr = if scan.json_mode {
+        let stderr = if scan.json_errors {
             JsonError::new(CODE_INTERNAL_ERROR, message).to_json_pretty_line()
         } else {
             render_error(color, scan.root_cmd.get_name(), &message, None, None)
@@ -694,20 +794,24 @@ fn completion_output(
             .iter()
             .any(|seen| return matches!(seen.arg.get_action(), ArgAction::Help)),
     };
-    let answer = completion::answer(cmd, args, style, &request)?;
+    let answer = completion::answer(cmd, args, (style, shells), &request)?;
     return Some(match answer {
         Ok(stdout) => ExitOutput {
             stdout,
             stderr: String::new(),
             exit_code: EXIT_OK,
         },
-        Err(error) => format_clap_error(scan, &error, version, color),
+        Err(error) => format_clap_error(scan, error, version, color),
     });
 }
 
-fn help_output(chain: &[&Command], exit_code: i32) -> ExitOutput {
+fn help_output(
+    chain: &[&Command],
+    headings: &[(String, Vec<String>)],
+    exit_code: i32,
+) -> ExitOutput {
     return ExitOutput {
-        stdout: help::render(chain),
+        stdout: help::render(chain, headings),
         stderr: String::new(),
         exit_code,
     };
@@ -722,7 +826,10 @@ struct CommandScan<'cmd> {
     asks_help_of_help_topic: bool,
     // The commands down to the one whose help was asked for.
     help_chain: Vec<&'cmd Command>,
+    // What the command line selects, and whether errors follow it.
     json_mode: bool,
+    json_errors: bool,
+    headings: &'cmd [(String, Vec<String>)],
     // The commands the invocation passed through, the arguments given on the command
     // line, and the command line itself.
     commands: Vec<&'cmd Command>,
@@ -768,6 +875,8 @@ struct Scanner<'cmd> {
     asks_help_of_help_topic: bool,
     version_cmd: Option<&'cmd Command>,
     json_flag: Option<bool>,
+    // A `--json` given to a group that only the commands below it take.
+    group_json: Option<bool>,
     commands: Vec<&'cmd Command>,
     seen: Vec<SeenArg<'cmd>>,
     #[cfg(feature = "completion")]
@@ -789,6 +898,7 @@ impl<'cmd> Scanner<'cmd> {
             asks_help_of_help_topic: false,
             version_cmd: None,
             json_flag: None,
+            group_json: None,
             commands: vec![root],
             seen: Vec::new(),
             #[cfg(feature = "completion")]
@@ -900,6 +1010,10 @@ impl<'cmd> Scanner<'cmd> {
             .is_some_and(|arg| return arg.is_allow_hyphen_values_set() && !arg.is_last_set());
         if positional_takes_it {
             return false;
+        }
+
+        if name == "json" && self.help.is_none() && takes_json_below(self.current) {
+            self.group_json = Some(attached.is_none_or(is_truthy));
         }
 
         self.expecting = Expecting::Nothing;
@@ -1167,7 +1281,17 @@ impl<'cmd> Scanner<'cmd> {
     }
 }
 
-fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> CommandScan<'cmd> {
+fn takes_json_below(cmd: &Command) -> bool {
+    return cmd.get_subcommands().any(|sub| {
+        return sub.get_arguments().any(is_json_switch) || takes_json_below(sub);
+    });
+}
+
+fn scan_command_args<'cmd>(
+    built: &'cmd Command,
+    args: &'cmd [OsString],
+    headings: &'cmd [(String, Vec<String>)],
+) -> CommandScan<'cmd> {
     let mut scanner = Scanner::new(built);
     let binary_names = usize::from(!built.is_no_binary_name_set());
     let mut tokens = args.iter().skip(binary_names).peekable();
@@ -1180,8 +1304,13 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
     }
 
     let help_chain = scanner.help_chain();
+    // It counts only where the run ends at a group.
+    let group_json = scanner
+        .group_json
+        .filter(|_| return scanner.current.has_subcommands());
     let json_mode = scanner
         .json_flag
+        .or(group_json)
         .unwrap_or_else(|| return default_json_mode(scanner.flag_cmd()));
 
     return CommandScan {
@@ -1192,6 +1321,8 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
         asks_help_of_help_topic: scanner.asks_help_of_help_topic,
         help_chain,
         json_mode,
+        json_errors: json_mode,
+        headings,
         commands: scanner.commands,
         seen: scanner.seen,
         args,
@@ -1244,16 +1375,21 @@ fn is_json_switch(arg: &Arg) -> bool {
             || arg.get_value_parser().type_id() == TypeId::of::<bool>());
 }
 
+// `--format`, free-form or listing `json`, or `--output` listing it, as a free-form
+// `--output` names a file.
 fn is_json_format_arg(arg: &Arg) -> bool {
-    if arg.get_long() != Some("format") || max_values(arg) == 0 {
+    let long = arg.get_long();
+    if !matches!(long, Some("format" | "output")) || max_values(arg) == 0 {
         return false;
     }
 
     let possible = arg.get_possible_values();
-    return possible.is_empty()
-        || possible.iter().any(|value| {
-            return value.matches("json", true);
-        });
+    if possible.is_empty() {
+        return long == Some("format");
+    }
+    return possible.iter().any(|value| {
+        return value.matches("json", true);
+    });
 }
 
 fn max_values(arg: &Arg) -> usize {
@@ -1324,9 +1460,115 @@ fn find_subcommand<'cmd>(cmd: &'cmd Command, token: &str) -> Option<&'cmd Comman
     });
 }
 
+fn missing_output(scan: &CommandScan<'_>, message: &str) -> ExitOutput {
+    if !scan.json_errors {
+        return help_output(&scan.commands, scan.headings, EXIT_USAGE);
+    }
+
+    let cmd_path = &scan.cmd_path;
+    let hint = format!("Run '{cmd_path} --help' for details.");
+    let payload = JsonError::with_hint(CODE_MISSING_SUBCOMMAND, message, hint);
+    return ExitOutput {
+        stdout: String::new(),
+        stderr: payload.to_json_pretty_line(),
+        exit_code: EXIT_USAGE,
+    };
+}
+
+// Puts the names help uses into the parts of `err` that name an argument. Values and
+// unknown arguments come from the user and stay as they are.
+fn name_arguments_as_help(scan: &CommandScan<'_>, err: &mut clap::Error) {
+    if err.kind() == ErrorKind::UnknownArgument {
+        return;
+    }
+
+    let mut names: Vec<(String, String)> = Vec::new();
+
+    // The deepest command wins where two commands name an argument alike.
+    for command in scan.commands.iter().rev() {
+        for arg in command.get_arguments() {
+            let ours = help::argument_label(arg);
+            names.push((arg.to_string(), ours.clone()));
+            names.push((arg.clone().required(true).to_string(), ours));
+        }
+        for group in command.get_groups() {
+            names.push(group_names(command, group.get_id()));
+        }
+    }
+
+    let rename = |name: &String| {
+        return names
+            .iter()
+            .find(|(clap_name, _)| return clap_name == name)
+            .map_or_else(|| return name.clone(), |(_, ours)| return ours.clone());
+    };
+
+    for kind in [ContextKind::InvalidArg, ContextKind::PriorArg] {
+        let renamed = match err.get(kind) {
+            Some(ContextValue::String(name)) => ContextValue::String(rename(name)),
+            Some(ContextValue::Strings(many)) => {
+                ContextValue::Strings(many.iter().map(rename).collect())
+            }
+            _ => continue,
+        };
+        err.insert(kind, renamed);
+    }
+}
+
+// Clap's name of a required group, and help's.
+fn group_names(command: &Command, group: &Id) -> (String, String) {
+    let mut groups = vec![group];
+    let mut members: Vec<&Arg> = Vec::new();
+
+    // Clap's order of nested groups.
+    while let Some(id) = groups.pop() {
+        let Some(group) = command
+            .get_groups()
+            .find(|group| return group.get_id() == id)
+        else {
+            continue;
+        };
+        for id in group.get_args() {
+            if let Some(arg) = command
+                .get_arguments()
+                .find(|arg| return arg.get_id() == id)
+            {
+                if !members.iter().any(|member| return member.get_id() == id) {
+                    members.push(arg);
+                }
+            } else {
+                groups.push(id);
+            }
+        }
+    }
+
+    let clap_names: Vec<String> = members
+        .iter()
+        .map(|arg| {
+            if !arg.is_positional() {
+                return arg.to_string();
+            }
+            return match arg.get_value_names() {
+                Some([name]) => name.to_string(),
+                Some(many) => many
+                    .iter()
+                    .map(|name| return format!("<{name}>"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None => arg.get_id().to_string(),
+            };
+        })
+        .collect();
+
+    return (
+        format!("<{}>", clap_names.join("|")),
+        help::group_label(&members),
+    );
+}
+
 fn format_clap_error(
     scan: &CommandScan<'_>,
-    err: &clap::Error,
+    mut err: clap::Error,
     version: Option<&VersionInfo>,
     color: bool,
 ) -> ExitOutput {
@@ -1334,7 +1576,9 @@ fn format_clap_error(
         ErrorKind::DisplayVersion if scan.json_mode => {
             return json_version_output(scan, version);
         }
-        ErrorKind::DisplayHelp => return help_output(&scan.help_chain, EXIT_OK),
+        ErrorKind::DisplayHelp => {
+            return help_output(&scan.help_chain, scan.headings, EXIT_OK);
+        }
         ErrorKind::DisplayVersion => {
             let mut text = err.to_string();
             if !text.ends_with('\n') {
@@ -1347,32 +1591,18 @@ fn format_clap_error(
             };
         }
         ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand | ErrorKind::MissingSubcommand => {
-            if scan.json_mode {
-                let cmd_path = &scan.cmd_path;
-                let hint = format!("Run '{cmd_path} --help' for details.");
-                let payload = JsonError::with_hint(
-                    CODE_MISSING_SUBCOMMAND,
-                    "Missing required subcommand",
-                    hint,
-                );
-                let json = payload.to_json_pretty_line();
-                return ExitOutput {
-                    stdout: String::new(),
-                    stderr: json,
-                    exit_code: EXIT_USAGE,
-                };
-            }
-
-            return help_output(&scan.commands, EXIT_USAGE);
+            return missing_output(scan, "Missing required subcommand");
         }
         _ => {
             let cmd_path = &scan.cmd_path;
             let bin_name = scan.root_cmd.get_name();
             let hint = format!("Run '{cmd_path} --help' for details.");
-            let message = rejected_env_message(scan, err)
-                .unwrap_or_else(|| return extract_concise_message(err));
+            let message = rejected_env_message(scan, &err).unwrap_or_else(|| {
+                name_arguments_as_help(scan, &mut err);
+                return extract_concise_message(&err);
+            });
 
-            if scan.json_mode {
+            if scan.json_errors {
                 let payload = JsonError::with_hint(CODE_INVALID_ARGUMENT, message, hint);
                 let json = payload.to_json_pretty_line();
                 return ExitOutput {
@@ -1466,8 +1696,9 @@ fn rejected_env_message(scan: &CommandScan<'_>, err: &clap::Error) -> Option<Str
             }
 
             let mut message = format!(
-                "invalid value in environment variable {} for '{arg}'",
-                variable.to_string_lossy()
+                "invalid value in environment variable {} for '{}'",
+                variable.to_string_lossy(),
+                help::argument_label(arg)
             );
             let possible: Vec<String> = arg
                 .get_possible_values()

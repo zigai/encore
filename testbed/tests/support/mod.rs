@@ -32,11 +32,13 @@ pub(crate) fn testbed(args: &[&str]) -> Command {
         .env("TERM", "xterm")
         .env_remove("NO_COLOR")
         .env_remove("NOCOLOR")
+        .env_remove("CLICOLOR_FORCE")
         .env_remove("PAGER")
         .env_remove("LINES")
         .env_remove("COLUMNS")
         .env_remove("TESTBED_RUNTIME")
         .env_remove("TESTBED_HELP")
+        .env_remove("TESTBED_APP")
         .env_remove("TESTBED_LOG_UNIT");
     return command;
 }

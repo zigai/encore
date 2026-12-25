@@ -7,7 +7,10 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgGroup, Command, CommandFactory, Parser, Subcommand, ValueEnum};
-use encore::cli::{EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, parse_command_from, parse_from};
+use encore::cli::{
+    EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, PrepareOptions, parse_command_from, parse_from,
+    render_help,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "shop", about = "Run the shop")]
@@ -419,4 +422,96 @@ fn defaults_under_the_home_directory_are_shortened() {
         help.contains(&format!("[default: {home}-other/data]")),
         "{help}"
     );
+}
+
+fn tool() -> Command {
+    return Command::new("tool")
+        .about("A tool whose descriptions are long enough to be wrapped at a narrow width")
+        .arg(Arg::new("file").required(true))
+        .args_conflicts_with_subcommands(true)
+        .subcommand(Command::new("alpha").about("First"))
+        .subcommand(Command::new("beta").about("Second"))
+        .subcommand(Command::new("gamma").about("Third"))
+        .subcommand(Command::new("delta").about("Fourth"));
+}
+
+#[test]
+fn render_help_gives_the_help_of_a_command_path_at_the_width() {
+    let command =
+        Command::new("tool").subcommand(Command::new("sync").visible_alias("sy").subcommand(
+            Command::new("push").about("Copy every local change to the server and report it"),
+        ));
+    let help = |path: &[&str], width| {
+        return render_help(&command, path, PrepareOptions::new(), width);
+    };
+
+    let ParseOutcome::Exit(printed) =
+        parse_command_from(command.clone(), ["tool", "sync", "push", "--help"])
+    else {
+        panic!("expected help");
+    };
+    // Piped help is 100 columns wide, which a terminal of 101 columns gives.
+    assert_eq!(help(&["sy", "push"], Some(101)), Some(printed.stdout));
+
+    let narrow = help(&["sync", "push"], Some(30)).expect("help");
+    assert!(
+        narrow.lines().all(|line| return line.len() < 30),
+        "{narrow}"
+    );
+    assert_eq!(
+        help(&["sync", "push"], None),
+        help(&["sync", "push"], Some(80))
+    );
+    assert_eq!(help(&["sync", "pull"], None), None);
+
+    let own = Command::new("tool").subcommand(Command::new("raw").override_help("Written by hand"));
+    let written = render_help(&own, &["raw"], PrepareOptions::new(), None).expect("help");
+    assert_eq!(written.trim_end(), "Written by hand");
+}
+
+#[test]
+fn a_command_whose_arguments_exclude_subcommands_shows_both_usage_forms() {
+    let forms = "Usage: tool <file> [flags]\n       tool <command>";
+
+    for subcommand_negates in [false, true] {
+        let command = tool().subcommand_negates_reqs(subcommand_negates);
+        let help = built(command.clone(), &["tool", "--help"]).stdout;
+        assert!(help.contains(forms), "{help}");
+        let error = built(command, &["tool", "x", "--bogus"]).stderr;
+        assert!(error.contains(forms), "{error}");
+    }
+
+    let own = tool().override_usage("tool <anything>");
+    let help = built(own.clone(), &["tool", "--help"]).stdout;
+    let error = built(own, &["tool", "x", "--bogus"]).stderr;
+
+    for text in [help, error] {
+        assert!(text.contains("Usage: tool <anything>"), "{text}");
+        assert!(!text.contains("tool <command>"), "{text}");
+    }
+}
+
+#[test]
+fn command_headings_stand_where_their_first_command_is() {
+    let options = PrepareOptions::new()
+        .command_heading("Late", ["delta", "missing"])
+        .command_heading("Early", ["alpha"]);
+
+    let help = render_help(&tool(), &[], options, None).expect("help");
+
+    let titles: Vec<&str> = help
+        .lines()
+        .filter(|line| return line.ends_with(':') && !line.starts_with(' '))
+        .collect();
+    assert_eq!(
+        titles,
+        ["Arguments:", "Early:", "Commands:", "Late:", "Flags:"],
+        "{help}"
+    );
+
+    for (title, name) in [("Early:", "alpha"), ("Late:", "delta")] {
+        let rows = section(&help, title);
+        assert_eq!(rows.len(), 1, "{help}");
+        assert!(rows[0].trim_start().starts_with(name), "{help}");
+    }
 }

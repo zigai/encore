@@ -1,6 +1,8 @@
 //! A CLI built on encore whose commands put the runner into the states its tests check.
 
 #[cfg(unix)]
+mod app;
+#[cfg(unix)]
 mod commands;
 #[cfg(unix)]
 mod completion;
@@ -23,6 +25,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     if env::var_os("TESTBED_HELP").is_some() {
         return help::run();
+    }
+    if env::var_os("TESTBED_APP").is_some() {
+        return app::run();
     }
     return commands::run();
 }

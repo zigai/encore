@@ -1,4 +1,4 @@
-//! Shell completion scripts for Bash, Zsh and Fish.
+//! Shell completion scripts for Bash, Zsh, Fish, `PowerShell` and Elvish.
 //!
 //! [`App::completion`](crate::run::App::completion) or
 //! [`PrepareOptions::completion`](crate::cli::PrepareOptions) adds a `completion <shell>`
@@ -10,28 +10,64 @@ use std::ffi::OsString;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, Command};
-use clap_complete::{Shell, generate};
+use clap_complete::{Shell as Generator, generate};
 
 const NAME: &str = "completion";
 const ARG_ID: &str = "encore_completion";
 const ABOUT: &str = "Generate shell completion scripts";
 const SHELL_HELP: &str = "Shell to write the script for";
 
-const SHELLS: [(&str, Shell); 3] = [
-    ("bash", Shell::Bash),
-    ("zsh", Shell::Zsh),
-    ("fish", Shell::Fish),
-];
+const DEFAULT_SHELLS: [Shell; 3] = [Shell::Bash, Shell::Zsh, Shell::Fish];
 
-/// How a CLI offers its completion scripts.
+/// A shell to offer a completion script for, chosen with
+/// [`App::completion_shells`](crate::run::App::completion_shells).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    /// Bash, named `bash`.
+    Bash,
+    /// Zsh, named `zsh`.
+    Zsh,
+    /// Fish, named `fish`.
+    Fish,
+    /// `PowerShell`, named `powershell`.
+    PowerShell,
+    /// Elvish, named `elvish`.
+    Elvish,
+}
+
+impl Shell {
+    const fn name(self) -> &'static str {
+        return match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+            Self::PowerShell => "powershell",
+            Self::Elvish => "elvish",
+        };
+    }
+
+    const fn generator(self) -> Generator {
+        return match self {
+            Self::Bash => Generator::Bash,
+            Self::Zsh => Generator::Zsh,
+            Self::Fish => Generator::Fish,
+            Self::PowerShell => Generator::PowerShell,
+            Self::Elvish => Generator::Elvish,
+        };
+    }
+}
+
+/// How a CLI offers its completion scripts, for Bash, Zsh and Fish unless
+/// [`PrepareOptions::completion_shells`](crate::cli::PrepareOptions::completion_shells)
+/// chooses others.
 ///
 /// A CLI that already has the command or flag keeps it, and every run fails until one
 /// of the two is removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
-    /// A `completion <bash|zsh|fish>` command, listed before `doctor` and `help`.
+    /// A `completion <shell>` command, listed before `doctor` and `help`.
     Command,
-    /// A `--completion <bash|zsh|fish>` flag, for a root command that takes positionals.
+    /// A `--completion <shell>` flag, for a root command that takes positionals.
     /// The rest of the command line is not checked, as with `--help`.
     Flag,
 }
@@ -48,23 +84,32 @@ pub(crate) const fn argument_id() -> &'static str {
 }
 
 // Adds the command or flag to a prepared root, unless the app has its own.
-pub(crate) fn offer(cmd: Command, style: Completion) -> Command {
+pub(crate) fn offer(cmd: Command, style: Completion, shells: &[Shell]) -> Command {
     return match style {
-        Completion::Command => offer_command(cmd),
-        Completion::Flag => offer_flag(cmd),
+        Completion::Command => offer_command(cmd, shells),
+        Completion::Flag => offer_flag(cmd, shells),
     };
 }
 
-fn shell_argument() -> Arg {
+fn offered(shells: &[Shell]) -> &[Shell] {
+    if shells.is_empty() {
+        return &DEFAULT_SHELLS;
+    }
+    return shells;
+}
+
+fn shell_argument(shells: &[Shell]) -> Arg {
+    let names: Vec<&str> = offered(shells)
+        .iter()
+        .map(|shell| return shell.name())
+        .collect();
     return Arg::new(ARG_ID)
         .value_name("shell")
-        .value_parser(PossibleValuesParser::new(
-            SHELLS.map(|(name, _)| return name),
-        ))
+        .value_parser(PossibleValuesParser::new(names))
         .help(ABOUT);
 }
 
-fn offer_command(mut cmd: Command) -> Command {
+fn offer_command(mut cmd: Command, shells: &[Shell]) -> Command {
     if cmd.find_subcommand(NAME).is_some() {
         return cmd;
     }
@@ -81,7 +126,7 @@ fn offer_command(mut cmd: Command) -> Command {
     let mut added = Command::new(NAME)
         .about(ABOUT)
         .disable_help_flag(true)
-        .arg(shell_argument().required(true).help(SHELL_HELP));
+        .arg(shell_argument(shells).required(true).help(SHELL_HELP));
     // The same display order as the first follower sorts before it by name.
     if let Some(first) = followers
         .first()
@@ -98,7 +143,7 @@ fn offer_command(mut cmd: Command) -> Command {
     return cmd;
 }
 
-fn offer_flag(cmd: Command) -> Command {
+fn offer_flag(cmd: Command, shells: &[Shell]) -> Command {
     let taken = cmd.get_arguments().any(|arg| {
         return arg.get_long() == Some(NAME)
             || arg
@@ -109,7 +154,7 @@ fn offer_flag(cmd: Command) -> Command {
         return cmd;
     }
 
-    let mut flag = shell_argument().long(NAME).action(ArgAction::Set);
+    let mut flag = shell_argument(shells).long(NAME).action(ArgAction::Set);
     // Sorts before `--help` by name, so `--help` stays last.
     if let Some(help) = cmd
         .get_arguments()
@@ -149,7 +194,7 @@ pub(crate) fn conflict(prepared: &Command, style: Completion) -> Option<String> 
 pub(crate) fn answer(
     prepared: &Command,
     args: &[OsString],
-    style: Completion,
+    (style, shells): (Completion, &[Shell]),
     request: &Request<'_>,
 ) -> Option<Result<String, clap::Error>> {
     match style {
@@ -157,7 +202,7 @@ pub(crate) fn answer(
             if request.help {
                 return None;
             }
-            let shell = shell_named(request.flag_value?)?;
+            let shell = shell_named(shells, request.flag_value?)?;
             return Some(Ok(script(prepared, shell)));
         }
         Completion::Command => {
@@ -173,7 +218,7 @@ pub(crate) fn answer(
                     let name = matches
                         .subcommand_matches(NAME)?
                         .get_one::<String>(ARG_ID)?;
-                    let shell = shell_named(name)?;
+                    let shell = shell_named(shells, name)?;
                     Some(Ok(script(prepared, shell)))
                 }
                 Err(error) => Some(Err(error)),
@@ -182,11 +227,11 @@ pub(crate) fn answer(
     }
 }
 
-fn shell_named(name: &str) -> Option<Shell> {
-    return SHELLS
+fn shell_named(shells: &[Shell], name: &str) -> Option<Shell> {
+    return offered(shells)
         .iter()
-        .find(|(known, _)| return *known == name)
-        .map(|(_, shell)| return *shell);
+        .find(|shell| return shell.name() == name)
+        .copied();
 }
 
 fn script(prepared: &Command, shell: Shell) -> String {
@@ -197,10 +242,10 @@ fn script(prepared: &Command, shell: Shell) -> String {
     if shell == Shell::Bash {
         return bash_script(prepared, &name);
     }
-    return generated(prepared, shell, &name);
+    return generated(prepared, shell.generator(), &name);
 }
 
-fn generated(prepared: &Command, shell: Shell, name: &str) -> String {
+fn generated(prepared: &Command, shell: Generator, name: &str) -> String {
     let mut buffer = Vec::new();
     generate(shell, &mut visible(prepared), name, &mut buffer);
     return String::from_utf8_lossy(&buffer).into_owned();
@@ -215,7 +260,7 @@ fn bash_script(prepared: &Command, name: &str) -> String {
 
     let mut script = String::new();
 
-    for line in generated(prepared, Shell::Bash, &stand_in).lines() {
+    for line in generated(prepared, Generator::Bash, &stand_in).lines() {
         match line.strip_suffix(&registered) {
             Some(start) if line.trim_start().starts_with("complete -F ") => {
                 script.push_str(start);

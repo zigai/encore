@@ -86,6 +86,8 @@ pub enum Rule {
     StutteringPlaceholder,
     /// Defaults and help contain no path of the machine that built the command.
     HostPath,
+    /// A command heading of the app names only commands that exist.
+    HeadingCommands,
     /// A command group invoked bare prints its help on stdout and exits `2`.
     BareGroup,
     /// An unknown flag is an error on stderr with exit `2`.
@@ -297,9 +299,17 @@ impl<F: Fn() -> Command> Contract<F> {
     }
 
     fn is_bare_group(&self, node: &Node<'_>) -> bool {
+        if self.is_flag_action_root(node) {
+            return node.declared.has_subcommands();
+        }
         let runs_bare = node.path.is_empty() && self.options.default_action_root
             || node.declared.is_subcommand_negates_reqs_set();
         return node.declared.has_subcommands() && !runs_bare;
+    }
+
+    // A root that shows help bare but runs with flags alone.
+    fn is_flag_action_root(&self, node: &Node<'_>) -> bool {
+        return node.path.is_empty() && self.options.flag_action_root;
     }
 
     fn check_listing(&self, node: &Node<'_>, report: &mut Report) {
@@ -310,9 +320,32 @@ impl<F: Fn() -> Command> Contract<F> {
         let listed = listed_subcommands(node.built);
         check_command_order(node, &listed, report);
 
-        let Some(heading) = node.built.get_subcommand_help_heading() else {
-            return;
-        };
+        if node.path.is_empty() {
+            for (title, names) in &self.options.command_headings {
+                self.check_heading(node, title, listed.len(), report);
+
+                for name in names {
+                    if node.built.find_subcommand(name).is_none_or(|sub| {
+                        return sub.get_name() != name;
+                    }) {
+                        report.add(
+                            &node.label,
+                            Rule::HeadingCommands,
+                            format!(
+                                "command heading '{title}' names '{name}', which is no command; fix the name in command_heading"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(heading) = node.built.get_subcommand_help_heading() {
+            self.check_heading(node, heading, listed.len(), report);
+        }
+    }
+
+    fn check_heading(&self, node: &Node<'_>, heading: &str, listed: usize, report: &mut Report) {
         if heading == "Commands" {
             return;
         }
@@ -322,16 +355,15 @@ impl<F: Fn() -> Command> Contract<F> {
                 &node.label,
                 Rule::HeadingWords,
                 format!(
-                    "command heading '{heading}' is not one word; rename it in subcommand_help_heading or remove that call"
+                    "command heading '{heading}' is not one word; rename it in subcommand_help_heading or command_heading, or remove that call"
                 ),
             );
-        } else if listed.len() < HEADING_THRESHOLD {
+        } else if listed < HEADING_THRESHOLD {
             report.add(
                 &node.label,
                 Rule::CommandHeading,
                 format!(
-                    "command heading '{heading}' on {} commands (fewer than {HEADING_THRESHOLD}); remove subcommand_help_heading, or waive Rule::CommandHeading if it separates a namespace",
-                    listed.len()
+                    "command heading '{heading}' on {listed} commands (fewer than {HEADING_THRESHOLD}); remove subcommand_help_heading or command_heading, or waive Rule::CommandHeading if it separates a namespace"
                 ),
             );
         }
@@ -345,7 +377,12 @@ impl<F: Fn() -> Command> Contract<F> {
                     && !output.stdout.trim().is_empty()
                     && output.stderr.is_empty() =>
             {
-                check_rendered(node, &plain_text(&output.stdout), host, report);
+                let headings: &[_] = if node.path.is_empty() {
+                    &self.options.command_headings
+                } else {
+                    &[]
+                };
+                check_rendered(node, &plain_text(&output.stdout), headings, host, report);
             }
             outcome => report.add(
                 label,
@@ -500,6 +537,10 @@ impl<F: Fn() -> Command> Contract<F> {
     }
 
     fn check_json_errors(&self, node: &Node<'_>, report: &mut Report) {
+        if !self.options.json_errors {
+            return;
+        }
+
         let json = node.built.get_arguments().find(|arg| {
             return arg.get_long() == Some("json") && !arg.get_action().takes_values();
         });
@@ -516,7 +557,8 @@ impl<F: Fn() -> Command> Contract<F> {
         }
 
         for switch in switches {
-            if self.is_bare_group(node) {
+            // Flags alone are a valid call of a flag action root.
+            if self.is_bare_group(node) && !self.is_flag_action_root(node) {
                 self.check_json_error(node, switch, CODE_MISSING_SUBCOMMAND, report);
             }
 
@@ -982,7 +1024,9 @@ impl HostPaths {
         let usable = |path: PathBuf| return path.parent().is_some().then_some(path);
         return Self {
             temp_dir: usable(env::temp_dir()),
-            home_dir: env::var_os("HOME").map(PathBuf::from).and_then(usable),
+            home_dir: env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(PathBuf::from)
+                .and_then(usable),
             executable: env::current_exe().ok().and_then(usable),
         };
     }
@@ -1061,7 +1105,13 @@ fn listed_flags<'help>(lines: &[&'help str]) -> Vec<&'help str> {
         .collect();
 }
 
-fn check_rendered(node: &Node<'_>, help: &str, host: &HostPaths, report: &mut Report) {
+fn check_rendered(
+    node: &Node<'_>,
+    help: &str,
+    headings: &[(String, Vec<String>)],
+    host: &HostPaths,
+    report: &mut Report,
+) {
     let label = &node.label;
 
     for noise in [
@@ -1126,12 +1176,18 @@ fn check_rendered(node: &Node<'_>, help: &str, host: &HostPaths, report: &mut Re
         .built
         .get_subcommand_help_heading()
         .unwrap_or("Commands");
-    let listing = sections.iter().find(|(title, _)| return *title == heading);
-    if let Some((_, lines)) = listing {
-        let expected: Vec<&str> = listed_subcommands(node.built)
-            .iter()
-            .map(|sub| return sub.get_name())
-            .collect();
+    let expected: Vec<&str> = listed_subcommands(node.built)
+        .iter()
+        .map(|sub| return sub.get_name())
+        .collect();
+    // Under the app's command headings, each section keeps the command order.
+    let titles = iter::once(heading).chain(headings.iter().map(|(title, _)| {
+        return title.strip_suffix(':').unwrap_or(title);
+    }));
+    for title in titles {
+        let Some((_, lines)) = sections.iter().find(|(other, _)| return *other == title) else {
+            continue;
+        };
         let shown: Vec<&str> = lines
             .iter()
             .filter_map(|line| {
@@ -1140,14 +1196,19 @@ fn check_rendered(node: &Node<'_>, help: &str, host: &HostPaths, report: &mut Re
             })
             .filter(|name| return expected.contains(name))
             .collect();
-        if !shown.is_empty() && shown != expected {
+        let in_order: Vec<&str> = expected
+            .iter()
+            .filter(|name| return shown.contains(name))
+            .copied()
+            .collect();
+        if shown != in_order {
             report.add(
                 label,
                 Rule::CommandOrder,
                 format!(
                     "help lists the commands as [{}], not as [{}]; fix override_help or help_template",
                     shown.join(", "),
-                    expected.join(", ")
+                    in_order.join(", ")
                 ),
             );
         }

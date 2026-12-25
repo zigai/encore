@@ -1,10 +1,11 @@
 //! Thin-rule console table renderer without vertical borders.
 
 use std::cmp::Reverse;
+use std::env;
 use std::io::{self, IsTerminal};
 use std::iter;
 
-use crate::term::{needs_escape, push_escaped, terminal_size};
+use crate::term::{needs_escape, parse_positive_u16, push_escaped, terminal_size};
 use crate::width::{Cluster, clusters, visible_width};
 
 const DEFAULT_MIN_WIDTH: usize = 4;
@@ -31,6 +32,8 @@ pub enum Overflow {
     Keep,
     /// Cut the content and end it with an ellipsis.
     Truncate,
+    /// Cut the middle of the content and put an ellipsis there, keeping both ends.
+    TruncateMiddle,
     /// Continue the content on further lines, breaking between words where possible.
     Wrap,
 }
@@ -89,6 +92,14 @@ impl Column {
     #[must_use]
     pub const fn truncate(mut self) -> Self {
         self.overflow = Overflow::Truncate;
+        return self;
+    }
+
+    /// Cuts the middle out of this column when the table does not fit, keeping both
+    /// ends.
+    #[must_use]
+    pub const fn truncate_middle(mut self) -> Self {
+        self.overflow = Overflow::TruncateMiddle;
         return self;
     }
 
@@ -214,12 +225,13 @@ impl TableOptions {
     }
 }
 
-/// Width of the terminal on standard output, or `None` when standard output is not
-/// a terminal. Pass it to [`TableOptions::max_width`] so piped output is never cut.
+/// Width of the terminal on standard output. When standard output is not a terminal,
+/// it is a positive `COLUMNS`, or else `None`. Pass it to [`TableOptions::max_width`]
+/// so piped output is only cut when `COLUMNS` asks for a width.
 #[must_use]
 pub fn stdout_width() -> Option<usize> {
     if !io::stdout().is_terminal() {
-        return None;
+        return parse_positive_u16(env::var_os("COLUMNS").as_deref()).map(usize::from);
     }
 
     return terminal_size().map(|(columns, _)| return usize::from(columns));
@@ -595,7 +607,7 @@ fn write_field(out: &mut String, column: &Column, value: &str, limit: usize, col
     let width = limit.saturating_sub(indent).max(min_width);
     let width = cap.map_or(width, |cap| return width.min(cap));
     let overflow = match column.overflow {
-        Overflow::Truncate => Overflow::Truncate,
+        Overflow::Truncate | Overflow::TruncateMiddle => column.overflow,
         Overflow::Keep | Overflow::Wrap => Overflow::Wrap,
     };
     let cell_style = style(DIM, color && column.dim);
@@ -621,10 +633,45 @@ fn cell_lines(text: &str, width: usize, overflow: Overflow) -> Vec<String> {
     if visible_width(text) <= width {
         return vec![text.to_owned()];
     }
-    if overflow == Overflow::Wrap {
-        return wrap(text, width);
+    return match overflow {
+        Overflow::Wrap => wrap(text, width),
+        Overflow::TruncateMiddle => vec![truncate_middle(text, width)],
+        Overflow::Keep | Overflow::Truncate => vec![truncate_with_ellipsis(text, width)],
+    };
+}
+
+// Keeps the start and the end of `text`, which is wider than `max_width`, giving the
+// start the larger half.
+fn truncate_middle(text: &str, max_width: usize) -> String {
+    let Some(room) = max_width.checked_sub(1) else {
+        return String::new();
+    };
+    let clusters = clusters(text);
+
+    let mut head_width = 0;
+    let mut head_end = 0;
+
+    for cluster in &clusters {
+        if head_width + cluster.width > room.div_ceil(2) {
+            break;
+        }
+        head_width += cluster.width;
+        head_end = cluster.end;
     }
-    return vec![truncate_with_ellipsis(text, width)];
+
+    // A wide character that did not fit the start leaves its column to the end.
+    let mut tail_width = 0;
+    let mut tail_start = text.len();
+
+    for cluster in clusters.iter().rev() {
+        if cluster.start < head_end || head_width + tail_width + cluster.width > room {
+            break;
+        }
+        tail_width += cluster.width;
+        tail_start = cluster.start;
+    }
+
+    return reopen_styles(text, &[(0, head_end), (tail_start, text.len())]).join("…");
 }
 
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -685,6 +732,14 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 })
                 .count()
                 .max(1);
+            // A path reads best broken after a `/`, though not one that would stand
+            // alone on its line.
+            let after_slash = word
+                .iter()
+                .take(fitting)
+                .rposition(|cluster| return text.get(cluster.start..cluster.end) == Some("/"))
+                .filter(|&index| return index > 0);
+            let fitting = after_slash.map_or(fitting, |index| return index + 1);
             if let Some(end) = word.get(fitting - 1) {
                 spans.push((first.start, end.end));
             }
