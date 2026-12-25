@@ -334,7 +334,7 @@ fn the_contract_accepts_encores_completion_and_reports_a_conflict() {
     for style in [Completion::Command, Completion::Flag] {
         Contract::new(plain)
             .prepare_options(options(style))
-            .skip_version()
+            .allow(Rule::Version)
             .assert();
     }
 
@@ -343,14 +343,14 @@ fn the_contract_accepts_encores_completion_and_reports_a_conflict() {
     };
     let contract = Contract::new(conflicting)
         .prepare_options(options(Completion::Command))
-        .skip_version();
+        .allow(Rule::Version);
     let violations = contract.check().expect_err("conflict");
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert_eq!(violations[0].rule(), Rule::Completion);
 
     Contract::new(conflicting)
         .prepare_options(options(Completion::Command))
-        .skip_version()
-        .skip_completion()
+        .allow(Rule::Version)
+        .allow(Rule::Completion)
         .assert();
 }

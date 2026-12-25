@@ -2,12 +2,14 @@
 //!
 //! ```
 //! use clap::Command;
-//! use encore::testing::Contract;
+//! use encore::testing::{Contract, Rule};
 //!
 //! Contract::new(|| Command::new("demo").about("Demo tool"))
-//!     .skip_version()
+//!     .allow(Rule::Version)
 //!     .assert();
 //! ```
+//!
+//! An [`App`](crate::run::App) gives its own with [`App::contract`](crate::run::App::contract).
 
 use std::env;
 use std::ffi::OsString;
@@ -19,7 +21,7 @@ use clap::{Arg, ArgAction, Command};
 
 use crate::cli::{
     CODE_INVALID_ARGUMENT, CODE_MISSING_SUBCOMMAND, CommandTreeError, EXIT_OK, EXIT_USAGE,
-    ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_command_from_with, prepare_with,
+    ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_command_uncolored, prepare_with,
     validate_command_tree,
 };
 #[cfg(feature = "completion")]
@@ -65,8 +67,10 @@ pub enum Rule {
     ColonInName,
     /// Commands keep a deliberate order, with `doctor` second to last and `help` last.
     CommandOrder,
-    /// A custom command heading is one word, on a listing of 20 or more commands.
+    /// A custom command heading is only on a listing of 20 or more commands.
     CommandHeading,
+    /// A custom command heading is one word.
+    HeadingWords,
     /// Commands and flags have a description starting with a capital letter.
     Description,
     /// Help lists `--help` last in its section, with `--version` right before it.
@@ -133,9 +137,7 @@ type JsonErrorCheck = Box<dyn Fn(&str, &str) -> Result<(), String>>;
 pub struct Contract<F> {
     factory: F,
     options: PrepareOptions,
-    skip_version: bool,
-    allow_command_groups: bool,
-    skip_completion: bool,
+    allowed: Vec<Rule>,
     json_error_check: Option<JsonErrorCheck>,
 }
 
@@ -146,9 +148,7 @@ impl<F: Fn() -> Command> Contract<F> {
         return Self {
             factory,
             options: PrepareOptions::new(),
-            skip_version: false,
-            allow_command_groups: false,
-            skip_completion: false,
+            allowed: Vec::new(),
             json_error_check: None,
         };
     }
@@ -160,25 +160,13 @@ impl<F: Fn() -> Command> Contract<F> {
         return self;
     }
 
-    /// Drops the requirement for `-V` and `--version`.
+    /// Waives `rule` on every command.
+    ///
+    /// Waiving [`Rule::Completion`] also checks a CLI with its own `completion` command
+    /// or `--completion` flag without the completion that its options ask for.
     #[must_use]
-    pub fn skip_version(mut self) -> Self {
-        self.skip_version = true;
-        return self;
-    }
-
-    /// Allows a custom command heading on a listing of fewer than 20 commands.
-    #[must_use]
-    pub fn allow_command_groups(mut self) -> Self {
-        self.allow_command_groups = true;
-        return self;
-    }
-
-    /// Checks the command without the completion that
-    /// [`prepare_options`](Contract::prepare_options) asks for.
-    #[must_use]
-    pub fn skip_completion(mut self) -> Self {
-        self.skip_completion = true;
+    pub fn allow(mut self, rule: Rule) -> Self {
+        self.allowed.push(rule);
         return self;
     }
 
@@ -194,7 +182,7 @@ impl<F: Fn() -> Command> Contract<F> {
         return self;
     }
 
-    /// Checks every rule on every visible command.
+    /// Checks every rule that is not waived, on every visible command.
     ///
     /// # Errors
     ///
@@ -243,14 +231,15 @@ impl<F: Fn() -> Command> Contract<F> {
             check_values(node, &host, &mut report);
             self.check_listing(node, &mut report);
             self.check_help(node, &host, &mut report);
-            if !self.skip_version {
-                self.check_version(node, &mut report);
-            }
+            self.check_version(node, &mut report);
             self.check_bare_group(node, &mut report);
             self.check_usage_error(node, &mut report);
             self.check_json_errors(node, &mut report);
         }
 
+        report
+            .violations
+            .retain(|violation| return !self.allowed.contains(&violation.rule));
         if report.violations.is_empty() {
             return Ok(());
         }
@@ -278,8 +267,15 @@ impl<F: Fn() -> Command> Contract<F> {
         )]
         let mut options = self.options.clone();
         #[cfg(feature = "completion")]
-        if self.skip_completion {
-            options.completion = None;
+        if self.allowed.contains(&Rule::Completion) {
+            // Offering it on top of the app's own would fail every probe.
+            let conflicts = options.completion.is_some_and(|style| {
+                let prepared = prepare_with((self.factory)(), options.clone());
+                return completion::conflict(&prepared, style).is_some();
+            });
+            if conflicts {
+                options.completion = None;
+            }
         }
         return options;
     }
@@ -293,7 +289,7 @@ impl<F: Fn() -> Command> Contract<F> {
         args.extend(node.path.iter().map(OsString::from));
         args.extend(extra.iter().map(OsString::from));
 
-        return match parse_command_from_with(command, args, self.probe_options()) {
+        return match parse_command_uncolored(command, &args, self.probe_options()) {
             ParseOutcome::Parsed(_) => Probe::Parsed,
             ParseOutcome::Exit(output) => Probe::Exit(output),
         };
@@ -319,20 +315,21 @@ impl<F: Fn() -> Command> Contract<F> {
         if heading == "Commands" {
             return;
         }
-        if heading.split_whitespace().count() != 1 {
+        let one_word = heading.split_whitespace().count() == 1;
+        if !one_word && !self.allowed.contains(&Rule::HeadingWords) {
             report.add(
                 &node.label,
-                Rule::CommandHeading,
+                Rule::HeadingWords,
                 format!(
                     "command heading '{heading}' is not one word; rename it in subcommand_help_heading or remove that call"
                 ),
             );
-        } else if listed.len() < HEADING_THRESHOLD && !self.allow_command_groups {
+        } else if listed.len() < HEADING_THRESHOLD {
             report.add(
                 &node.label,
                 Rule::CommandHeading,
                 format!(
-                    "command heading '{heading}' on {} commands (fewer than {HEADING_THRESHOLD}); remove subcommand_help_heading, or call allow_command_groups() if it separates a namespace",
+                    "command heading '{heading}' on {} commands (fewer than {HEADING_THRESHOLD}); remove subcommand_help_heading, or waive Rule::CommandHeading if it separates a namespace",
                     listed.len()
                 ),
             );
@@ -390,7 +387,7 @@ impl<F: Fn() -> Command> Contract<F> {
                 report.add(
                     label,
                     Rule::Version,
-                    "no '-V, --version'; set a version with PrepareOptions::version or Command::version (ArgAction::Version for your own flag), or call skip_version()".to_owned(),
+                    "no '-V, --version'; set a version with PrepareOptions::version or Command::version (ArgAction::Version for your own flag), or waive Rule::Version".to_owned(),
                 );
             }
             return;

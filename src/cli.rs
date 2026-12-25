@@ -5,20 +5,19 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::ptr;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Arg, ArgAction, ArgMatches, Command, Parser};
+use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(feature = "completion")]
 use crate::completion::{self, Completion};
 use crate::help;
-use crate::term::escape_bidi;
+use crate::term::{color_enabled, escape_bidi, escape_controls};
 use crate::version::VersionInfo;
 
 /// Clean success exit code.
@@ -90,12 +89,13 @@ impl PrepareOptions {
 ///
 /// Recursively disables Clap's default `-h` help binding so `-h` stays free everywhere,
 /// attaches a global `--help` flag, configures parent groups with subcommands to show
-/// group help on bare invocation, and sets leaf commands to emit concise usage errors
-/// instead of full help when arguments are missing. A group marked with
+/// group help on bare invocation, and gives leaf commands concise usage errors
+/// for missing arguments. A group marked with
 /// [`Command::subcommand_negates_reqs`] also runs bare and keeps doing so.
 ///
 /// Parsing through this module renders help that never shows an environment value,
-/// unless the command sets its own help text or template.
+/// unless the command sets its own help or template. Usage lines take the command's
+/// name or `bin_name`, not the file's.
 #[must_use]
 pub fn prepare(cmd: Command) -> Command {
     return prepare_with(cmd, PrepareOptions::default());
@@ -449,6 +449,10 @@ pub enum ParseOutcome<T> {
 }
 
 /// Parses process arguments (`std::env::args_os`) with [`prepare`] applied.
+///
+/// Like every parse function here, it returns text ready to print: an error is colored
+/// as [`App`](crate::run::App) colors it when standard error is a terminal that takes
+/// color, and is plain otherwise.
 #[must_use]
 pub fn parse<T: Parser>() -> ParseOutcome<T> {
     return parse_from(env::args_os());
@@ -480,9 +484,8 @@ where
     S: Into<OsString>,
 {
     let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
-    let (_, outcome) = parse_invocation(T::command(), &args, opts, |matches| {
-        return T::from_arg_matches(&matches);
-    });
+    let extract = |matches: ArgMatches| return T::from_arg_matches(&matches);
+    let (_, outcome) = parse_invocation(T::command(), &args, opts, extract, true);
     return outcome;
 }
 
@@ -520,8 +523,58 @@ where
     S: Into<OsString>,
 {
     let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
-    let (_, outcome) = parse_invocation(cmd, &args, opts, Ok);
+    let (_, outcome) = parse_invocation(cmd, &args, opts, Ok, true);
     return outcome;
+}
+
+// What `parse_command_from_with` does, with errors left plain.
+#[cfg(feature = "testing")]
+pub(crate) fn parse_command_uncolored(
+    cmd: Command,
+    args: &[OsString],
+    opts: PrepareOptions,
+) -> ParseOutcome<ArgMatches> {
+    let (_, outcome) = parse_invocation(cmd, args, opts, Ok, false);
+    return outcome;
+}
+
+// The one text layout of an error, for parse errors and a handler's failures.
+pub(crate) fn render_error(
+    color: bool,
+    app_name: &str,
+    message: &str,
+    usage: Option<&str>,
+    hint: Option<&str>,
+) -> String {
+    let paint = |style: &str, text: String| {
+        if color {
+            return format!("{style}{text}\x1b[0m");
+        }
+        return text;
+    };
+
+    let name = paint("\x1b[1;31m", format!("{app_name}:"));
+    let mut text = format!("{name} {}\n", escape_lines(message));
+    if let Some(usage) = usage {
+        text.push('\n');
+        text.push_str(usage.trim_end());
+        text.push('\n');
+    }
+    if let Some(hint) = hint {
+        text.push('\n');
+        text.push_str(&paint("\x1b[2m", escape_lines(hint)));
+        text.push('\n');
+    }
+    return text;
+}
+
+// Escapes control characters but keeps the text's line breaks.
+fn escape_lines(text: &str) -> String {
+    return text
+        .lines()
+        .map(|line| return escape_controls(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
 }
 
 // What the runner needs to know about an invocation to report its failures.
@@ -529,6 +582,8 @@ pub(crate) struct Invocation {
     pub(crate) json: bool,
     pub(crate) app_name: String,
     pub(crate) command_path: String,
+    // Whether error text is styled.
+    pub(crate) color: bool,
     root: Command,
     path: Vec<String>,
 }
@@ -554,6 +609,7 @@ pub(crate) fn parse_invocation<T>(
     args: &[OsString],
     opts: PrepareOptions,
     extract: impl FnOnce(ArgMatches) -> Result<T, clap::Error>,
+    styled: bool,
 ) -> (Invocation, ParseOutcome<T>) {
     let version = opts.version.clone();
     #[cfg(feature = "completion")]
@@ -561,11 +617,13 @@ pub(crate) fn parse_invocation<T>(
     let cmd = prepare_with(cmd, opts);
 
     let mut built = cmd.clone();
-    set_bin_name_like_clap(&mut built, args);
     built.build();
     let scan = scan_command_args(&built, args);
 
     let json = scan.json_mode;
+    let color = styled
+        && built.get_color() != ColorChoice::Never
+        && color_enabled(io::stderr().is_terminal());
     let command_path = scan.cmd_path.clone();
     let path: Vec<String> = scan
         .commands
@@ -576,7 +634,7 @@ pub(crate) fn parse_invocation<T>(
 
     #[cfg(feature = "completion")]
     let completed = style.and_then(|style| {
-        return completion_output(&cmd, args, style, &scan, version.as_ref());
+        return completion_output(&cmd, args, style, &scan, version.as_ref(), color);
     });
     #[cfg(not(feature = "completion"))]
     let completed = None;
@@ -588,7 +646,7 @@ pub(crate) fn parse_invocation<T>(
     } else {
         match cmd.try_get_matches_from(args).and_then(extract) {
             Ok(parsed) => ParseOutcome::Parsed(parsed),
-            Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
+            Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref(), color)),
         }
     };
 
@@ -596,6 +654,7 @@ pub(crate) fn parse_invocation<T>(
         json,
         app_name: built.get_name().to_owned(),
         command_path,
+        color,
         root: built,
         path,
     };
@@ -609,12 +668,13 @@ fn completion_output(
     style: Completion,
     scan: &CommandScan<'_>,
     version: Option<&VersionInfo>,
+    color: bool,
 ) -> Option<ExitOutput> {
     if let Some(message) = completion::conflict(cmd, style) {
         let stderr = if scan.json_mode {
             JsonError::new(CODE_INTERNAL_ERROR, message).to_json_pretty_line()
         } else {
-            format!("{}: {message}\n", scan.root_cmd.get_name())
+            render_error(color, scan.root_cmd.get_name(), &message, None, None)
         };
         return Some(ExitOutput {
             stdout: String::new(),
@@ -641,7 +701,7 @@ fn completion_output(
             stderr: String::new(),
             exit_code: EXIT_OK,
         },
-        Err(error) => format_clap_error(scan, &error, version),
+        Err(error) => format_clap_error(scan, &error, version, color),
     });
 }
 
@@ -651,19 +711,6 @@ fn help_output(chain: &[&Command], exit_code: i32) -> ExitOutput {
         stderr: String::new(),
         exit_code,
     };
-}
-
-// Help that encore renders itself must name the binary the way clap would.
-fn set_bin_name_like_clap(cmd: &mut Command, args: &[OsString]) {
-    if cmd.get_bin_name().is_some() || cmd.is_no_binary_name_set() {
-        return;
-    }
-    let binary = args.first().and_then(|path| {
-        return Path::new(path).file_name().and_then(OsStr::to_str);
-    });
-    if let Some(name) = binary {
-        cmd.set_bin_name(name);
-    }
 }
 
 struct CommandScan<'cmd> {
@@ -1281,6 +1328,7 @@ fn format_clap_error(
     scan: &CommandScan<'_>,
     err: &clap::Error,
     version: Option<&VersionInfo>,
+    color: bool,
 ) -> ExitOutput {
     match err.kind() {
         ErrorKind::DisplayVersion if scan.json_mode => {
@@ -1335,7 +1383,7 @@ fn format_clap_error(
             }
 
             let usage = help::usage(&scan.commands);
-            let stderr = format!("{bin_name}: {message}\n\n{usage}\n\n{hint}\n");
+            let stderr = render_error(color, bin_name, &message, Some(&usage), Some(&hint));
 
             return ExitOutput {
                 stdout: String::new(),

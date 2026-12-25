@@ -15,6 +15,7 @@ use std::iter;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{ArgMatches, Command, Parser};
 
@@ -28,6 +29,8 @@ use crate::completion::Completion;
 use crate::logs;
 pub use crate::signal::{BrokenPipePolicy, Shutdown, Signal};
 use crate::term::{self, ConfirmError, QuietPanics, SavedMode};
+#[cfg(feature = "testing")]
+use crate::testing::Contract;
 use crate::version::VersionInfo;
 #[cfg(unix)]
 use crate::{cli::EXIT_SIGINT, signal};
@@ -212,14 +215,22 @@ fn causes<'error>(
 /// What a handler can ask of the runner.
 #[derive(Debug)]
 pub struct Context {
-    json: bool,
+    // Set in JSON mode, and hides panic messages until the run is over.
+    json: OnceLock<QuietPanics>,
 }
 
 impl Context {
-    /// Returns `true` when the command line, environment or defaults select JSON output.
+    /// Returns `true` when the command line, environment or defaults select JSON output,
+    /// or after [`Context::report_as_json`].
     #[must_use]
-    pub const fn json(&self) -> bool {
-        return self.json;
+    pub fn json(&self) -> bool {
+        return self.json.get().is_some();
+    }
+
+    /// Reports a failure or panic of this run as the JSON envelope from now on, for a
+    /// handler that learns only now that its caller wants JSON.
+    pub fn report_as_json(&self) {
+        self.json.get_or_init(QuietPanics::new);
     }
 
     /// Opts into graceful shutdown for as long as the returned token or a clone of it
@@ -335,9 +346,18 @@ impl<T, E> App<T, E> {
         };
     }
 
+    /// Returns the contract test of this app, with its command, version and settings.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn contract(&self) -> Contract<impl Fn() -> Command + use<T, E>> {
+        let command = self.command.clone();
+        return Contract::new(move || return command.clone()).prepare_options(self.options.clone());
+    }
+
     /// Parses the process arguments, runs `handler` and reports its failure.
     ///
-    /// Call it from `main` and return the result. A panic in `handler` exits `1`.
+    /// Call it from `main` and return the result. A panic in `handler` exits `1`, but
+    /// under `panic = "abort"` text mode aborts after the message.
     pub fn run<F, R>(self, handler: F) -> ExitCode
     where
         F: FnOnce(T, &Context) -> Result<(), R>,
@@ -372,8 +392,8 @@ impl<T, E> App<T, E> {
         let saved_mode = SavedMode::save();
 
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-        let (invocation, outcome) =
-            cli::parse_invocation(self.command, &args, self.options, self.extract);
+        let (mut invocation, outcome) =
+            cli::parse_invocation(self.command, &args, self.options, self.extract, true);
         let value = match outcome {
             ParseOutcome::Parsed(value) => value,
             ParseOutcome::Exit(output) => {
@@ -382,14 +402,18 @@ impl<T, E> App<T, E> {
         };
 
         let context = Context {
-            json: invocation.json,
+            json: OnceLock::new(),
         };
+        if invocation.json {
+            context.report_as_json();
+        }
+
         let convert = self.convert;
-        let quiet = invocation.json.then(QuietPanics::new);
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             return handler(value, &context).map_err(|error| return convert(error.into()));
         }));
-        drop(quiet);
+        invocation.json = context.json();
+        drop(context);
 
         #[cfg(unix)]
         let policy = signal::pipe_policy();
@@ -504,43 +528,17 @@ fn report_failure(invocation: &Invocation, failure: &Failure, policy: BrokenPipe
             write_stderr("\n");
         }
     } else {
-        write_stderr(&render_text(invocation, failure, hint.as_deref()));
+        let usage = failure.usage.then(|| return invocation.usage());
+        write_stderr(&cli::render_error(
+            invocation.color,
+            &invocation.app_name,
+            &failure.message,
+            usage.as_deref(),
+            hint.as_deref(),
+        ));
     }
 
     return failure.exit_code;
-}
-
-fn render_text(invocation: &Invocation, failure: &Failure, hint: Option<&str>) -> String {
-    let color = term::color_enabled(io::stderr().is_terminal());
-    let paint = |style: &str, text: String| {
-        if color {
-            return format!("{style}{text}\x1b[0m");
-        }
-        return text;
-    };
-
-    let name = paint("\x1b[1;31m", format!("{}:", invocation.app_name));
-    let mut text = format!("{name} {}\n", escape_lines(&failure.message));
-    if failure.usage {
-        text.push('\n');
-        text.push_str(invocation.usage().trim_end());
-        text.push('\n');
-    }
-    if let Some(hint) = hint {
-        text.push('\n');
-        text.push_str(&paint("\x1b[2m", escape_lines(hint)));
-        text.push('\n');
-    }
-    return text;
-}
-
-// Escapes control characters but keeps the text's line breaks.
-fn escape_lines(text: &str) -> String {
-    return text
-        .lines()
-        .map(|line| return term::escape_controls(line).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
 }
 
 fn report_panic(invocation: &Invocation, payload: Box<dyn Any + Send>) -> i32 {

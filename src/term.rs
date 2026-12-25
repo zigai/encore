@@ -493,6 +493,7 @@ pub(crate) fn report_panic_as_json() {
 }
 
 /// Hides panic messages for as long as the value lives.
+#[derive(Debug)]
 pub(crate) struct QuietPanics(());
 
 impl QuietPanics {

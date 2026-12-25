@@ -8,11 +8,24 @@
 
 mod support;
 
+#[expect(
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "a test helper fails the test by panicking"
+)]
+#[path = "../../tests/support/pty.rs"]
+mod pty;
+
+use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt;
-use std::process::{ExitStatus, Stdio};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+
+use encore::run::{App, Failure};
+use pty::{Pty, Reaped};
 
 use support::{LEAVE_ALT_SCREEN, Output, Process, SHOW_CURSOR, Terminal, run, testbed};
 
@@ -476,4 +489,186 @@ fn a_command_built_at_runtime_behaves_like_a_derived_one() {
 
     let plugin = run(testbed(&["plugin"]).env("TESTBED_RUNTIME", "1"));
     assert_eq!(plugin.stdout, "plugin ran\n");
+}
+
+/// Runs the testbed with standard output and standard error each on a terminal or a
+/// pipe, and returns what reached standard error.
+fn standard_error(args: &[&str], stdout_terminal: bool, no_color: bool) -> (String, String) {
+    let on_terminal = |stderr_terminal: bool| {
+        let terminal = Pty::open(100);
+        let mut command = testbed(args);
+
+        if no_color {
+            command.env("NO_COLOR", "1");
+        }
+        command.stdin(Stdio::null());
+        command.stdout(if stdout_terminal {
+            terminal.stdio()
+        } else {
+            Stdio::null()
+        });
+        command.stderr(if stderr_terminal {
+            terminal.stdio()
+        } else {
+            Stdio::piped()
+        });
+        let mut child = Reaped(command.spawn().expect("spawn testbed"));
+        child.wait();
+
+        drop(command);
+
+        let mut piped = String::new();
+
+        if let Some(mut stderr) = child.0.stderr.take() {
+            stderr.read_to_string(&mut piped).expect("stderr");
+        }
+
+        let shown = terminal.finish().replace('\r', "");
+        return if stderr_terminal { shown } else { piped };
+    };
+
+    return (on_terminal(true), on_terminal(false));
+}
+
+#[test]
+fn parse_errors_and_failures_are_colored_alike() {
+    for args in [
+        &["fail", "--nope"][..],
+        &["fail", "--kind", "usage"][..],
+        &["fail", "--kind", "nope"][..],
+    ] {
+        for stdout_terminal in [true, false] {
+            let (terminal, piped) = standard_error(args, stdout_terminal, false);
+            assert!(!piped.contains('\x1b'), "{args:?}: {piped:?}");
+            assert!(
+                terminal.starts_with("\x1b[1;31mtestbed:\x1b[0m "),
+                "{args:?}: {terminal:?}"
+            );
+            assert!(
+                terminal.ends_with("\n\x1b[2mRun 'testbed fail --help' for details.\x1b[0m\n"),
+                "{args:?}: {terminal:?}"
+            );
+            let stripped = terminal
+                .replace("\x1b[1;31m", "")
+                .replace("\x1b[2m", "")
+                .replace("\x1b[0m", "");
+            assert_eq!(stripped, piped, "{args:?}");
+
+            let (terminal, _) = standard_error(args, stdout_terminal, true);
+            assert_eq!(terminal, piped, "{args:?}");
+        }
+
+        let mut json = args.to_vec();
+        json.push("--json");
+        let (terminal, _) = standard_error(&json, true, false);
+        assert!(!terminal.contains('\x1b'), "{args:?}: {terminal:?}");
+    }
+}
+
+#[test]
+fn an_executable_with_another_file_name_is_still_called_by_its_command_name() {
+    for args in [
+        &["fail", "--nope"][..],
+        &["fail", "--kind", "usage"],
+        &["fail", "--help"],
+    ] {
+        let output = run(testbed(args).arg0("/opt/tools/testbed-v2"));
+        let text = format!("{}{}", output.stdout, output.stderr);
+        assert!(text.contains("Usage: testbed fail"), "{args:?}: {text}");
+        assert!(!text.contains("testbed-v2"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_handler_can_ask_for_its_failure_as_json() {
+    for (args, code, error) in [
+        (
+            &["--code", "not_found", "--hint", "Look.", "--exit-code", "3"][..],
+            3,
+            serde_json::json!({"code": "not_found", "message": "it broke", "hint": "Look."}),
+        ),
+        (
+            &["--kind", "usage"][..],
+            2,
+            serde_json::json!({
+                "code": "invalid_argument",
+                "message": "it broke",
+                "hint": "Run 'testbed fail --help' for details."
+            }),
+        ),
+        (
+            &["--kind", "pretty"][..],
+            1,
+            serde_json::json!({"code": "internal_error", "message": "it broke"}),
+        ),
+        (
+            &["--kind", "panic"][..],
+            1,
+            serde_json::json!({
+                "code": "internal_error",
+                "message": "the program failed unexpectedly"
+            }),
+        ),
+    ] {
+        let mut all = vec!["--report-json"];
+        all.extend_from_slice(args);
+        let output = failing(&all);
+
+        assert_eq!(output.code(), code, "{args:?}: {}", output.stderr);
+        assert_eq!(output.stdout, "json=true\n", "{args:?}");
+        let value: serde_json::Value = serde_json::from_str(&output.stderr).expect("JSON");
+        assert_eq!(value["error"], error, "{args:?}");
+    }
+}
+
+#[test]
+fn asking_for_json_hides_no_panic_after_the_run() {
+    const NAME: &str = "asking_for_json_hides_no_panic_after_the_run";
+
+    if pty::scenario().is_some() {
+        let app = App::command(clap::Command::new("demo"));
+        app.run_from(["demo"], |_, context| {
+            context.report_as_json();
+            return Ok::<(), Failure>(());
+        });
+        panic!("after the run");
+    }
+
+    let output = run(&mut pty::scenario_command(NAME, "quiet"));
+    let text = format!("{}{}", output.stdout, output.stderr);
+    assert!(text.contains("after the run"), "{text}");
+}
+
+/// The testbed built with `panic = "abort"`, in a target directory of its own.
+fn aborting_testbed(args: &[&str]) -> Command {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("panic-abort");
+    let built = Command::new(env!("CARGO"))
+        .args(["build", "--offline", "--quiet", "--package", "testbed"])
+        .args(["--config", "profile.dev.panic='abort'", "--target-dir"])
+        .arg(&target)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .status()
+        .expect("cargo");
+    assert!(built.success(), "cargo build");
+
+    let mut command = Command::new(target.join("debug/testbed"));
+    command.args(args);
+    return command;
+}
+
+#[test]
+fn a_panic_with_abort_is_an_envelope_only_in_json_mode() {
+    let panicking = ["fail", "--kind", "panic"];
+
+    let text = run(&mut aborting_testbed(&panicking));
+    assert_eq!(text.status.signal(), Some(libc::SIGABRT), "{}", text.stderr);
+    assert!(text.stderr.contains("boom secret-text"), "{}", text.stderr);
+
+    for flag in ["--report-json", "--json"] {
+        let output = run(aborting_testbed(&panicking).arg(flag));
+        assert_eq!(output.code(), 1, "{flag}: {}", output.stderr);
+        let value: serde_json::Value = serde_json::from_str(&output.stderr).expect("JSON");
+        assert_eq!(value["error"]["code"], "internal_error", "{flag}");
+    }
 }

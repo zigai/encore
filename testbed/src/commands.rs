@@ -93,6 +93,8 @@ struct FailArgs {
     exit_code: Option<i32>,
     #[arg(long, value_enum, default_value_t = Kind::Plain)]
     kind: Kind,
+    #[arg(long, help = "Ask for a JSON report from inside the handler")]
+    report_json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -119,6 +121,7 @@ enum Kind {
     Cause,
     BrokenPipe,
     Confirm,
+    Panic,
 }
 
 // Stands for `anyhow::Error` and friends, which cannot convert into `Failure`.
@@ -248,7 +251,13 @@ fn execute(cli: &Cli, ctx: &Context) -> Result<(), AppError> {
             say("after pager")?;
         }
         Task::Fill => write!(io::stdout(), "buffered")?,
-        Task::Fail(args) => return Err(fail(args)?),
+        Task::Fail(args) => {
+            if args.report_json {
+                ctx.report_as_json();
+                say(&format!("json={}", ctx.json()))?;
+            }
+            return Err(fail(args)?);
+        }
         Task::Foreign { graceful } => foreign(ctx, *graceful)?,
         Task::Background => background()?,
         Task::Children(args) => signals::run(ctx, args)?,
@@ -384,10 +393,16 @@ fn pipes() -> Result<(), AppError> {
     return Ok(());
 }
 
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the runner's panic handling is under test"
+)]
 fn fail(args: &FailArgs) -> io::Result<AppError> {
     let mut failure = match args.kind {
         Kind::Plain => Failure::new(&args.message),
         Kind::Usage => Failure::usage(&args.message),
+        #[expect(clippy::panic, reason = "the runner's panic handling is under test")]
+        Kind::Panic => panic!("boom secret-text"),
         Kind::Silent => {
             say("findings")?;
             Failure::silent(1)

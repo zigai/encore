@@ -682,16 +682,18 @@ fn derive_commands_run_bare_with_the_global_flags_of_the_app() {
 #[test]
 fn the_command_meets_the_cli_contract() {
     use clap::CommandFactory;
-    use encore::testing::Contract;
+    use encore::testing::{Contract, Rule};
 
-    Contract::new(DemoCli::command).skip_version().assert();
+    Contract::new(DemoCli::command)
+        .allow(Rule::Version)
+        .assert();
     Contract::new(|| {
         let layout = Layout::new().components().clear();
         return clap::Command::new("demo")
             .about("Demo tool")
             .subcommand(layout.command());
     })
-    .skip_version()
+    .allow(Rule::Version)
     .assert();
 }
 

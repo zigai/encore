@@ -1,5 +1,9 @@
 //! Integration tests for `encore::cli`.
 
+#[cfg(unix)]
+#[path = "support/pty.rs"]
+mod pty;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -8,6 +12,8 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
@@ -1218,4 +1224,95 @@ fn a_long_flag_keeps_its_short_flag_outside_logs_and_hidden_commands() {
             expected_command: "app two".to_owned(),
         }])
     );
+}
+
+#[test]
+fn usage_lines_name_the_command_not_the_executable() {
+    let app = || {
+        return clap::Command::new("demo")
+            .subcommand(clap::Command::new("run").arg(clap::Arg::new("file").required(true)));
+    };
+    let output = |command: clap::Command, args: &[&str]| {
+        let mut line = vec!["/opt/tools/demo-v2"];
+        line.extend_from_slice(args);
+        let ParseOutcome::Exit(output) = parse_command_from(command, line) else {
+            panic!("expected an early exit");
+        };
+        return format!("{}{}", output.stdout, output.stderr);
+    };
+
+    for args in [&["run"][..], &["run", "--bogus"], &["run", "--help"], &[]] {
+        let text = output(app(), args);
+        assert!(text.contains("Usage: demo "), "{args:?}: {text}");
+        assert!(!text.contains("demo-v2"), "{args:?}: {text}");
+
+        let text = output(app().bin_name("chosen"), args);
+        assert!(text.contains("Usage: chosen "), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_rejected_value_cannot_send_control_sequences() {
+    let command =
+        clap::Command::new("demo").arg(clap::Arg::new("size").long("size").value_parser(["small"]));
+
+    let ParseOutcome::Exit(output) =
+        parse_command_from(command, ["demo", "--size", "a\rb\u{202e}c"])
+    else {
+        panic!("expected a usage error");
+    };
+
+    assert!(
+        !output.stderr.contains(['\r', '\u{202e}']),
+        "{:?}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("a\\rb\\u202ec"),
+        "{:?}",
+        output.stderr
+    );
+}
+
+#[test]
+fn a_command_that_refuses_color_gets_none_on_errors() {
+    if env::var_os("ENCORE_TEST_NEVER_COLOR").is_some() {
+        for choice in [clap::ColorChoice::Auto, clap::ColorChoice::Never] {
+            let command = clap::Command::new("demo").color(choice);
+            let ParseOutcome::Exit(output) = parse_command_from(command, ["demo", "--bogus"])
+            else {
+                panic!("expected a usage error");
+            };
+            let text = output.stderr.replace('\x1b', "ESC");
+            io::stderr().write_all(text.as_bytes()).expect("stderr");
+        }
+
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let terminal = pty::Pty::open(100);
+        let mut child = pty::scenario_command(
+            "a_command_that_refuses_color_gets_none_on_errors",
+            "never-color",
+        );
+        child
+            .env("ENCORE_TEST_NEVER_COLOR", "1")
+            .env("TERM", "xterm")
+            .env_remove("NO_COLOR")
+            .env_remove("NOCOLOR")
+            .stdout(Stdio::null())
+            .stderr(terminal.stdio());
+        let status = pty::Reaped(child.spawn().expect("spawn test binary")).wait();
+        drop(child);
+
+        let text = terminal.finish();
+        assert!(status.success(), "{text}");
+        assert_eq!(text.matches("ESC[1;31mdemo:").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("demo: ").count() + text.matches("demo:ESC").count(),
+            2,
+            "{text}"
+        );
+    }
 }

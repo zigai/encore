@@ -1,13 +1,27 @@
 //! Integration tests for `encore::testing`.
 #![cfg(feature = "testing")]
 
+#[cfg(unix)]
+#[path = "support/pty.rs"]
+mod pty;
+
 use std::env;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::Stdio;
 
-use clap::{Arg, ArgAction, Command, CommandFactory, Parser, Subcommand, ValueEnum, value_parser};
+use clap::{
+    Arg, ArgAction, ArgMatches, Command, CommandFactory, Parser, Subcommand, ValueEnum,
+    value_parser,
+};
 use encore::cli::PrepareOptions;
+#[cfg(feature = "completion")]
+use encore::completion::Completion;
+use encore::run::{App, Failure};
 use encore::testing::{Contract, Rule, Violation};
 use encore::version::VersionInfo;
+#[cfg(unix)]
+use pty::{Pty, Reaped};
 
 /// Manage demo jobs.
 #[derive(Debug, Parser)]
@@ -622,29 +636,106 @@ fn accepts_default_action_root() {
 }
 
 #[test]
-fn skip_version_drops_the_version_rule() {
-    Contract::new(|| return command("app"))
-        .skip_version()
-        .skip_completion()
-        .assert();
+fn waiving_a_rule_drops_that_rule_and_no_other() {
+    let broken = || return command("app").arg(switch("plain"));
+    let found = |rules: &[Rule]| {
+        let contract = rules.iter().fold(Contract::new(broken), |contract, &rule| {
+            return contract.allow(rule);
+        });
+        return contract.check().err().unwrap_or_default();
+    };
+
+    assert_only(&found(&[Rule::Version]), Rule::PlainFlag, "app");
+    assert_only(&found(&[Rule::PlainFlag]), Rule::Version, "app");
+    assert!(found(&[Rule::Version, Rule::PlainFlag]).is_empty());
 }
 
 #[test]
-fn allow_command_groups_permits_a_one_word_heading_only() {
+fn waiving_a_short_listing_heading_keeps_the_one_word_rule() {
     let grouped = |heading: &'static str| {
         return Contract::new(move || {
             return app()
                 .subcommand_help_heading(heading)
                 .subcommand(command("run"));
         })
-        .allow_command_groups()
+        .allow(Rule::CommandHeading)
         .check()
         .err()
         .unwrap_or_default();
     };
 
     assert!(grouped("Harnesses").is_empty());
-    assert_only(&grouped("Git Tools"), Rule::CommandHeading, "app");
+    assert_only(&grouped("Git Tools"), Rule::HeadingWords, "app");
+}
+
+fn unversioned() -> Command {
+    return command("app")
+        .arg(pair_format())
+        .subcommand(command("list"));
+}
+
+#[test]
+fn an_app_gives_its_contract_with_its_own_settings() {
+    let found = |app: App<ArgMatches>| return app.contract().check().err().unwrap_or_default();
+    let version = || return VersionInfo::new("1.0.0");
+
+    App::<Demo>::new().contract().assert();
+    assert_only(&found(App::command(command("app"))), Rule::Version, "app");
+    assert_only(
+        &found(App::command(unversioned()).version(version())),
+        Rule::JsonError,
+        "app",
+    );
+
+    let app = App::command(unversioned())
+        .version(version())
+        .default_action_root();
+    app.contract().assert();
+    // The app is still there to run.
+    let code = app.run_from(["app", "list"], |_, _| return Ok::<(), Failure>(()));
+    assert_eq!(code, 0);
+}
+
+#[cfg(feature = "completion")]
+#[test]
+fn an_app_contract_offers_the_completion_the_app_asks_for() {
+    let own = || {
+        return app()
+            .subcommand(command("list"))
+            .subcommand(command("completion"));
+    };
+    App::command(own()).contract().assert();
+
+    let asking = App::command(own()).completion(Completion::Command);
+    let found = asking.contract().check().err().unwrap_or_default();
+    assert_only(&found, Rule::Completion, "app");
+    asking.contract().allow(Rule::Completion).assert();
+}
+
+// Parse errors are colored for a terminal, which the contract must not report.
+#[cfg(unix)]
+#[test]
+fn the_contract_passes_with_standard_error_on_a_terminal() {
+    if pty::scenario().is_some() {
+        Contract::new(|| return app().subcommand(command("run"))).assert();
+        return;
+    }
+
+    let terminal = Pty::open(80);
+    let mut child = pty::scenario_command(
+        "the_contract_passes_with_standard_error_on_a_terminal",
+        "contract",
+    );
+    child
+        .env("TERM", "xterm")
+        .env_remove("NO_COLOR")
+        .env_remove("NOCOLOR");
+    child.stderr(terminal.stdio()).stdout(Stdio::null());
+    let status = Reaped(child.spawn().expect("spawn test binary")).wait();
+    drop(child);
+
+    let text = terminal.finish();
+    assert!(status.success(), "{text}");
 }
 
 #[test]
