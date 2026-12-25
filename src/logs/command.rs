@@ -1,19 +1,25 @@
 //! The clap definition of `logs`, shared by derive and runtime-built CLIs.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches};
 
-use super::Error;
 use super::request::{ClearFlags, Flags, Request, ViewFlags};
+use super::{Error, Level};
+use crate::cli::{FORMAT_FLAGS, selects_json};
 
 const ABOUT: &str = "Display diagnostic logs";
 const PRIMARY: &str = "Flags";
 const FILTER: &str = "Filter Flags";
 const OUTPUT: &str = "Output Flags";
+// The levels that help and completion offer.
+const LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
 // The flags of `logs` itself that its subcommands do not take.
 const VIEW_ONLY: [&str; 17] = [
@@ -57,6 +63,9 @@ pub struct Layout {
     path: bool,
     clear: bool,
     inherited_json: bool,
+    inherited_verbose: bool,
+    pub(super) paged: bool,
+    pub(super) hidden_fields: Vec<String>,
     taken_shorts: Vec<char>,
     pub(super) now: Option<SystemTime>,
 }
@@ -77,6 +86,9 @@ impl Layout {
             path: true,
             clear: false,
             inherited_json: false,
+            inherited_verbose: false,
+            paged: false,
+            hidden_fields: Vec::new(),
             taken_shorts: Vec::new(),
             now: None,
         };
@@ -123,6 +135,36 @@ impl Layout {
     #[must_use]
     pub const fn inherited_json(mut self) -> Self {
         self.inherited_json = true;
+        return self;
+    }
+
+    /// Uses the global `--verbose` flag of the root command instead of adding one. The
+    /// flag's id must be `verbose` and it must be a switch or a count. JSON output
+    /// ignores it.
+    #[must_use]
+    pub const fn inherited_verbose(mut self) -> Self {
+        self.inherited_verbose = true;
+        return self;
+    }
+
+    /// Shows text history through [the pager](crate::pager) when standard output is a
+    /// terminal that it does not fit, in [`Request::run_in`] only. Following and JSON
+    /// output are never paged.
+    #[must_use]
+    pub const fn paged(mut self) -> Self {
+        self.paged = true;
+        return self;
+    }
+
+    /// Leaves the fields `names` out of compact text. `--verbose` shows them, `--field`
+    /// matches them and JSON output keeps them.
+    #[must_use]
+    pub fn hidden_fields<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.hidden_fields.extend(names.into_iter().map(Into::into));
         return self;
     }
 
@@ -233,7 +275,9 @@ impl Layout {
                 "choice",
                 "Minimum log level [choices: trace, debug, info, warn, error]",
             )
-            .short(self.short('l')),
+            .short(self.short('l'))
+            .value_parser(LevelValues)
+            .hide_possible_values(true),
         ];
         if self.components != Components::None {
             args.push(
@@ -282,7 +326,8 @@ impl Layout {
 
     fn output_args(&self) -> Vec<Arg> {
         let mut args = Vec::new();
-        if self.fields {
+
+        if self.fields && !self.inherited_verbose {
             args.push(
                 switch(
                     "verbose",
@@ -317,10 +362,16 @@ impl Layout {
             return matches.try_get_one::<String>(id).ok().flatten().cloned();
         };
         let given = VIEW_ONLY.iter().any(|&id| {
-            return matches.try_contains_id(id).unwrap_or(false)
+            return !(id == "verbose" && self.inherited_verbose)
+                && matches.try_contains_id(id).unwrap_or(false)
                 && matches.value_source(id) == Some(ValueSource::CommandLine);
         });
-        let json = is_set(matches, "json");
+        let json = is_set(matches, "json") || has_json_format(matches);
+        let verbose = if self.inherited_verbose {
+            !json && (is_set(matches, "verbose") || is_counted(matches, "verbose"))
+        } else {
+            is_set(matches, "verbose")
+        };
 
         return match matches.subcommand() {
             Some(("path", path)) => Flags::Path {
@@ -346,7 +397,7 @@ impl Layout {
                 grep: text("grep"),
                 ignore_case: is_set(matches, "ignore-case"),
                 invert_match: is_set(matches, "invert-match"),
-                verbose: is_set(matches, "verbose"),
+                verbose,
                 relative: is_set(matches, "relative"),
                 utc: is_set(matches, "utc"),
                 no_wrap: is_set(matches, "no-wrap"),
@@ -368,6 +419,52 @@ fn value(id: &'static str, name: &'static str, help: &'static str) -> Arg {
 // The ids may be left out of a layout, so missing ones read as unset.
 fn is_set(matches: &ArgMatches, id: &str) -> bool {
     return matches.try_get_one::<bool>(id).ok().flatten() == Some(&true);
+}
+
+fn is_counted(matches: &ArgMatches, id: &str) -> bool {
+    let count = matches.try_get_one::<u8>(id).ok().flatten();
+    return count.is_some_and(|&count| return count > 0);
+}
+
+// Whether a global format flag of the root command selects JSON. A path typed value
+// names a file, whatever it is.
+fn has_json_format(matches: &ArgMatches) -> bool {
+    return FORMAT_FLAGS.iter().any(|&id| {
+        let is_file = matches!(matches.try_get_one::<PathBuf>(id), Ok(Some(_)));
+        let value = matches
+            .try_get_raw(id)
+            .ok()
+            .flatten()
+            .and_then(|mut values| return values.next_back());
+        return !is_file && value.and_then(OsStr::to_str).is_some_and(selects_json);
+    });
+}
+
+// Takes every spelling that `Level` parses and offers only the usual names.
+#[derive(Debug, Clone)]
+struct LevelValues;
+
+impl TypedValueParser for LevelValues {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<String, clap::Error> {
+        if let Some(text) = value
+            .to_str()
+            .filter(|text| return text.parse::<Level>().is_ok())
+        {
+            return Ok(text.to_owned());
+        }
+        return PossibleValuesParser::new(LEVELS).parse_ref(cmd, arg, value);
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        return Some(Box::new(LEVELS.into_iter().map(PossibleValue::new)));
+    }
 }
 
 fn list(matches: &ArgMatches, id: &str) -> Option<Vec<String>> {

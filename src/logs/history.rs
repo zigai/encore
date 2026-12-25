@@ -32,6 +32,8 @@ pub(super) struct Snapshot {
     pub(super) active: Option<Opened>,
     // Oldest first.
     pub(super) backups: Vec<Opened>,
+    // Whether the walk back ended at a file that `read_before` knows.
+    pub(super) joined: bool,
 }
 
 impl Snapshot {
@@ -53,10 +55,12 @@ impl Snapshot {
             },
         };
         let mut next = first;
+        let mut joined = false;
 
         loop {
             if let Some(file) = next.take() {
                 if read_before(&file) {
+                    joined = true;
                     break;
                 }
                 older.push(file);
@@ -75,6 +79,7 @@ impl Snapshot {
         return Ok(Self {
             active,
             backups: older,
+            joined,
         });
     }
 

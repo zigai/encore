@@ -580,6 +580,44 @@ fn an_executable_with_another_file_name_is_still_called_by_its_command_name() {
 }
 
 #[test]
+fn context_goes_before_the_message_and_keeps_the_rest_of_the_failure() {
+    let usage = [
+        "--kind",
+        "usage",
+        "--code",
+        "bad_day",
+        "--hint",
+        "Look.",
+        "--exit-code",
+        "3",
+        "--context",
+        "while syncing",
+    ];
+    let text = failing(&usage);
+    assert_eq!(text.code(), 3);
+    let start = "testbed: while syncing: it broke\n\nUsage: testbed fail";
+    assert!(text.stderr.starts_with(start), "{:?}", text.stderr);
+    assert!(text.stderr.contains("Look."), "{:?}", text.stderr);
+
+    let json = failing(&[&usage[..], &["--json"]].concat());
+    let value: serde_json::Value = serde_json::from_str(&json.stderr).expect("JSON");
+    assert_eq!(
+        value["error"],
+        serde_json::json!({"code": "bad_day", "message": "while syncing: it broke", "hint": "Look."})
+    );
+
+    let pretty = ["--kind", "pretty", "--context", "while syncing"];
+    assert_eq!(failing(&pretty).stderr, "x the report\n  | detail\n");
+    let json = failing(&[&pretty[..], &["--json"]].concat());
+    let value: serde_json::Value = serde_json::from_str(&json.stderr).expect("JSON");
+    assert_eq!(value["error"]["message"], "while syncing: it broke");
+
+    let output = run_with_closed_stdout(&["fail", "--kind", "broken-pipe", "--context", "writing"]);
+    assert_eq!(output.code(), 141, "{}", output.stderr);
+    assert_eq!(output.stderr, "");
+}
+
+#[test]
 fn a_handler_can_ask_for_its_failure_as_json() {
     for (args, code, error) in [
         (

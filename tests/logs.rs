@@ -18,9 +18,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::slice;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Command, Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, Command, Parser, Subcommand, value_parser};
 use encore::cli::{ParseOutcome, parse_from};
 use encore::logs::{
     self, Console, Error, Layout, Level, LogFile, LogRecord, ParsedLine, Source, Spec,
@@ -183,6 +185,16 @@ fn every_filter_selects_the_records_it_names() {
         ["Slow"]
     );
     assert_eq!(selected(&["--field", "code=7"]), ["pull"]);
+    assert_eq!(selected(&["--field", "level=ERROR"]), ["disk"]);
+    assert_eq!(selected(&["--field", "level=warn"]), ["Slow"]);
+    assert_eq!(
+        selected(&["--field", "level!=Warning"]),
+        ["pull", "disk", "bare"]
+    );
+    for level in ["WARN", "warning", " Warn "] {
+        assert_eq!(selected(&["--level", level]), ["Slow", "disk"], "{level:?}");
+    }
+
     assert_eq!(
         selected(&["--field", "user!=ada"]),
         ["pull", "disk", "bare"]
@@ -502,7 +514,6 @@ fn invalid_flags_fail_with_the_standard_message_before_any_file_is_opened() {
     assert_eq!(run(&source, &[]).failure().0, 1);
 
     let count = "invalid line count: expected an integer from 0 to 100000";
-    let level = "invalid log level: expected trace, debug, info, warn, or error";
     let component = "invalid component filter: component name cannot be empty";
     let field = "invalid field filter: expected key=value or key!=value";
     let human = "--verbose, --relative, and --no-wrap cannot be used with --json";
@@ -534,8 +545,6 @@ fn invalid_flags_fail_with_the_standard_message_before_any_file_is_opened() {
         (&["--lines", "many"], count),
         (&["--lines", ""], count),
         (&["--lines", "100001"], count),
-        (&["--level", "loud"], level),
-        (&["--level", "fatal"], level),
         (
             &["--since", "1h", "--until", "2h"],
             "invalid time filter: --since must not be after --until",
@@ -561,6 +570,21 @@ fn invalid_flags_fail_with_the_standard_message_before_any_file_is_opened() {
         let shown = run(&source, args);
         assert_eq!(shown.failure(), (2, (*message).to_owned()), "{args:?}");
         assert_eq!((shown.out.as_str(), shown.err.as_str()), ("", ""));
+    }
+
+    for level in ["loud", "fatal", ""] {
+        let error = layout()
+            .command()
+            .try_get_matches_from(["logs", "--level", level])
+            .expect_err(level);
+        assert_eq!(error.kind(), ErrorKind::InvalidValue, "{level:?}");
+        let message = error.to_string();
+        if !level.is_empty() {
+            assert!(
+                message.contains("[possible values: trace, debug, info, warn, error]"),
+                "{message}"
+            );
+        }
     }
 
     for args in [&["-n", "100000"][..], &["-n", "0"], &["-l", "Warning"]] {
@@ -1105,4 +1129,149 @@ fn a_record_stops_growing_at_the_size_cap() {
     assert_eq!(records[0]["continuation"].as_array().map(Vec::len), Some(3));
     assert_eq!(records[1]["message"], "after");
     assert_eq!(shown.err.lines().count(), 2, "{}", shown.err);
+}
+
+/// The output of `logs` under a root command with these global flags.
+#[track_caller]
+fn under_root(layout: &Layout, flags: &[Arg], source: &Source, args: &[&str]) -> Run {
+    let root = flags
+        .iter()
+        .fold(Command::new("demo"), |root, flag| {
+            return root.arg(flag.clone().global(true));
+        })
+        .subcommand(layout.command());
+    let matches = root
+        .try_get_matches_from([&["demo"], args].concat())
+        .expect("arguments parse");
+    let (_, matches) = matches.subcommand().expect("logs");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input = io::empty();
+    let result = layout.request(matches).and_then(|request| {
+        let mut console = Console::new(&mut input, &mut out, &mut err);
+        return request.run(source, &mut console);
+    });
+
+    return Run {
+        result,
+        out: String::from_utf8(out).expect("utf-8 output"),
+        err: String::from_utf8(err).expect("utf-8 warnings"),
+    };
+}
+
+#[test]
+fn a_global_format_flag_selects_json_unless_it_names_a_file() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = log_in(&directory, &at(1, "info", "one"));
+    let is_json = |flag: Arg, args: &[&str]| {
+        let run = under_root(&layout(), &[flag], &source, args);
+        assert!(run.result.is_ok(), "{args:?}: {:?}", run.result);
+        return run.out.starts_with('{');
+    };
+
+    let format = || return Arg::new("format").long("format");
+    assert!(is_json(format(), &["--format", "JSON", "logs"]));
+    assert!(is_json(format(), &["logs", "--format", "json", "path"]));
+    assert!(!is_json(format(), &["logs", "--format", "table"]));
+    assert!(is_json(format().default_value("json"), &["logs"]));
+
+    let file = || {
+        return Arg::new("output")
+            .long("output")
+            .value_parser(value_parser!(PathBuf));
+    };
+    assert!(!is_json(file(), &["--output", "json", "logs"]));
+}
+
+#[test]
+fn an_inherited_verbose_switch_shows_every_field_and_json_ignores_it() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (_, source) = log_in(&directory, "{\"msg\":\"one\",\"pid\":7}\n");
+    let layout = Layout::new().clear().inherited_verbose();
+    let verbose = Arg::new("verbose")
+        .long("verbose")
+        .action(ArgAction::SetTrue);
+    let shown = |args: &[&str]| {
+        let run = under_root(&layout, slice::from_ref(&verbose), &source, args);
+        assert!(run.result.is_ok(), "{args:?}: {:?}", run.result);
+        return run.out;
+    };
+
+    assert_eq!(shown(&["logs"]), "INFO  one\n");
+    assert_eq!(shown(&["--verbose", "logs"]), "INFO  one pid=7\n");
+    assert_eq!(shown(&["logs", "--verbose"]), "INFO  one pid=7\n");
+    assert_eq!(
+        shown(&["logs", "--verbose", "--json"]),
+        "{\"msg\":\"one\",\"pid\":7}\n"
+    );
+    assert!(shown(&["--verbose", "logs", "path"]).ends_with("app.log\n"));
+    assert!(shown(&["--verbose", "logs", "clear", "--yes"]).starts_with("Cleared"));
+
+    let command = layout.command();
+    let flags: Vec<&str> = command.get_arguments().filter_map(Arg::get_long).collect();
+    assert!(flags.contains(&"field"), "{flags:?}");
+    assert!(!flags.contains(&"verbose"), "{flags:?}");
+}
+
+#[test]
+fn hidden_fields_are_left_out_of_compact_text_only() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let stored = "{\"msg\":\"one\",\"trace_id\":\"abc\",\"user\":\"ada\"}";
+    let (_, source) = log_in(&directory, &format!("{stored}\n"));
+    let layout = layout().hidden_fields(["trace_id"]);
+    let shown = |args: &[&str]| {
+        return run_on(&layout, &source, args, &Terminal::default()).out;
+    };
+
+    assert_eq!(shown(&[]), "INFO  one user=ada\n");
+    assert_eq!(shown(&["-v"]), "INFO  one trace_id=abc user=ada\n");
+    assert_eq!(shown(&["--field", "trace_id=abc"]), "INFO  one user=ada\n");
+    assert_eq!(shown(&["--field", "trace_id!=abc"]), "");
+    assert_eq!(shown(&["--json"]), format!("{stored}\n"));
+}
+
+#[test]
+fn a_json_line_read_by_a_parser_is_printed_as_stored() {
+    #[expect(clippy::unnecessary_wraps, reason = "the parser's signature")]
+    fn parser(_: Option<&str>, line: &str) -> Option<ParsedLine> {
+        let level = if line.contains("boom") {
+            Level::Error
+        } else {
+            Level::Info
+        };
+        return Some(ParsedLine::Record(LogRecord::new("parsed").level(level)));
+    }
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let stored = r#"{"z":1,"what":"boo\u006d","n":123456789012345678901234567890}"#;
+    let content = format!("{stored}\n{{\"what\":\"calm\"}}\nboom as text\n");
+    let (_, source) = log_in(&directory, &content);
+    let source = source.parser(parser);
+
+    let compact = run(&source, &["--json"]);
+    assert_eq!(
+        compact.lines(),
+        [
+            stored,
+            r#"{"what":"calm"}"#,
+            r#"{"level":"error","message":"parsed"}"#,
+        ]
+    );
+    let pretty = run(&source, &["--json", "--pretty", "-n", "3"]);
+    assert!(
+        pretty.out.starts_with(
+            "{\n  \"z\": 1,\n  \"what\": \"boo\\u006d\",\n  \"n\": 123456789012345678901234567890\n}\n"
+        ),
+        "{}",
+        pretty.out
+    );
+    // The line says nothing of a level; the parser does.
+    let filtered = run(&source, &["--json", "--level", "error"]);
+    assert_eq!(
+        filtered.lines(),
+        [r#"{"level":"error","message":"parsed"}"#]
+    );
+    assert_eq!(
+        run(&source, &["--level", "info", "-n", "1"]).lines(),
+        ["ERROR parsed"]
+    );
 }

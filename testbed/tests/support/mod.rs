@@ -39,6 +39,8 @@ pub(crate) fn testbed(args: &[&str]) -> Command {
         .env_remove("TESTBED_RUNTIME")
         .env_remove("TESTBED_HELP")
         .env_remove("TESTBED_APP")
+        .env_remove("TESTBED_LOGS")
+        .env_remove("VIEWER_OUTPUT")
         .env_remove("TESTBED_LOG_UNIT");
     return command;
 }

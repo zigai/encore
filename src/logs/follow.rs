@@ -10,11 +10,11 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use super::Error;
-use super::fs::{file_id, path_id};
+use super::fs::{file_id, is_removed, path_id};
 use super::history::{Opened, Snapshot, Stamp, locate, stamp};
 use super::lines::{Line, LineReader, MAX_RECORD, Next};
 use super::output::Output;
-use super::record::{Origin, ParsedLine, Record};
+use super::record::{Origin, ParsedLine, Record, json_object};
 use super::source::{LogFile, Parser};
 
 // Also the longest time before a request to stop is noticed.
@@ -408,7 +408,15 @@ fn parse(
                 Some(ParsedLine::Continuation) => {
                     return Some(Entry::Continuation(text.into_owned()));
                 }
-                Some(ParsedLine::Record(record)) => Some(Record::parsed(&text, record)),
+                Some(ParsedLine::Record(record)) => {
+                    let mut record = Record::parsed(&text, record);
+
+                    if let Some((object, _)) = json_object(&bytes) {
+                        object.clone_into(&mut record.raw);
+                        record.origin = Origin::ParsedJson;
+                    }
+                    Some(record)
+                }
                 None => plain(&text),
             };
             (record, "unrecognized record")
@@ -453,6 +461,7 @@ fn drain(
             Next::Line(line) => emit(line, reader.number(), log, records, selection, output)?,
             Next::Replaced => {
                 follow_up(records.take(), output)?;
+                output.notice("truncated", log.path(), "reading it from the start");
                 reader.rewind();
             }
             Next::End => break,
@@ -527,6 +536,9 @@ fn poll(
         return Ok(());
     }
 
+    // Backups that nothing already read leads up to.
+    let detached = !snapshot.joined && !snapshot.backups.is_empty();
+
     if let Some(mut reader) = tracked.reader.take() {
         drain_finished(&mut reader, log, &mut tracked.records, selection, output)?;
         // A removed file can mark no place among the backups.
@@ -537,6 +549,13 @@ fn poll(
             .is_some()
         {
             tracked.known = Some(finished);
+        } else if detached && is_removed(reader.file()).map_err(failed)? {
+            // Files that came after it may have been removed without ever being read.
+            output.notice(
+                "gap in",
+                log.path(),
+                "rotation may have removed records before they were read",
+            );
         }
     }
     tracked.known = snapshot.newest_stamp().or(tracked.known);

@@ -46,6 +46,9 @@ pub const CODE_INTERNAL_ERROR: &str = "internal_error";
 
 const HOVER_WIDTH: usize = 80;
 
+// The long names of the flags whose value `json` selects JSON.
+pub(crate) const FORMAT_FLAGS: [&str; 2] = ["format", "output"];
+
 /// Options controlling how [`prepare_with`] normalizes a [`Command`] tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareOptions {
@@ -1148,7 +1151,7 @@ impl<'cmd> Scanner<'cmd> {
             self.completion_value = Some(value.to_owned());
         }
         if is_json_format_arg(arg) {
-            self.json_flag = Some(value.eq_ignore_ascii_case("json"));
+            self.json_flag = Some(selects_json(value));
         }
     }
 
@@ -1354,9 +1357,13 @@ fn default_json_mode(cmd: &Command) -> bool {
             if json_flag {
                 return is_truthy(&text);
             }
-            return text.eq_ignore_ascii_case("json");
+            return selects_json(&text);
         });
     });
+}
+
+pub(crate) fn selects_json(value: &str) -> bool {
+    return value.eq_ignore_ascii_case("json");
 }
 
 fn is_truthy(value: &str) -> bool {
@@ -1379,7 +1386,7 @@ fn is_json_switch(arg: &Arg) -> bool {
 // `--output` names a file.
 fn is_json_format_arg(arg: &Arg) -> bool {
     let long = arg.get_long();
-    if !matches!(long, Some("format" | "output")) || max_values(arg) == 0 {
+    if !long.is_some_and(|long| return FORMAT_FLAGS.contains(&long)) || max_values(arg) == 0 {
         return false;
     }
 

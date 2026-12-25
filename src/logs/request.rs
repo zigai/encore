@@ -76,6 +76,8 @@ struct View {
     verbose: bool,
     relative: bool,
     no_wrap: bool,
+    hidden_fields: Vec<String>,
+    paged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +97,7 @@ enum Action {
 #[derive(Debug, Clone)]
 pub struct Request {
     action: Action,
+    dry_run: bool,
 }
 
 #[derive(Serialize)]
@@ -136,7 +139,10 @@ impl Request {
                 }
             }
         };
-        return Ok(Self { action });
+        return Ok(Self {
+            action,
+            dry_run: false,
+        });
     }
 
     /// Returns `true` when the invocation asks for JSON, so that its errors should be
@@ -147,6 +153,22 @@ impl Request {
             Action::View(view) => view.format != Format::Text,
             Action::Path { json } | Action::Clear { json, .. } => *json,
         };
+    }
+
+    /// Makes `clear` only say what it would clear, without asking or needing `--yes`.
+    /// The view and `path` do the same either way.
+    #[must_use]
+    pub const fn dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        return self;
+    }
+
+    // Whether text history goes through the pager on a terminal.
+    pub(super) fn pages(&self) -> bool {
+        return matches!(
+            &self.action,
+            Action::View(view) if view.paged && !view.watch && view.format == Format::Text
+        );
     }
 
     pub(super) fn follows(&self) -> bool {
@@ -169,7 +191,16 @@ impl Request {
                 json,
                 yes,
                 components,
-            } => run_clear(*json, *yes, components, source, console),
+            } => {
+                let consent = if self.dry_run {
+                    Consent::DryRun
+                } else if *yes {
+                    Consent::Given
+                } else {
+                    Consent::Ask
+                };
+                run_clear(*json, consent, components, source, console)
+            }
         };
         return match result {
             Err(Error::Write(err)) if is_broken_pipe(&err) => Ok(()),
@@ -295,6 +326,8 @@ fn view(layout: &Layout, flags: &ViewFlags) -> Result<View, Error> {
         verbose: flags.verbose,
         relative: flags.relative,
         no_wrap: flags.no_wrap,
+        hidden_fields: layout.hidden_fields.clone(),
+        paged: layout.paged,
     });
 }
 
@@ -379,6 +412,7 @@ fn run_view(view: &View, source: &Source, console: &mut Console<'_>) -> Result<(
             verbose: view.verbose,
             relative: view.relative,
             time_only: false,
+            hidden_fields: view.hidden_fields.clone(),
         },
         out: &mut *console.out,
         err: &mut *console.err,
@@ -440,6 +474,14 @@ fn write_named(out: &mut dyn Write, files: &[LogFile]) -> io::Result<()> {
     return Ok(());
 }
 
+fn write_planned(out: &mut dyn Write, files: &[PathBuf]) -> io::Result<()> {
+    for path in files {
+        let path = path.to_string_lossy();
+        writeln!(out, "Would clear {}", escape_controls(&path))?;
+    }
+    return Ok(());
+}
+
 // The component of a file, or else its name without the extension.
 fn name_of(file: &LogFile) -> String {
     return file.component.clone().unwrap_or_else(|| {
@@ -452,14 +494,22 @@ fn name_of(file: &LogFile) -> String {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Consent {
+    Ask,
+    Given,
+    // Nothing is changed, so there is nothing to consent to.
+    DryRun,
+}
+
 fn run_clear(
     json: bool,
-    yes: bool,
+    consent: Consent,
     components: &[String],
     source: &Source,
     console: &mut Console<'_>,
 ) -> Result<(), Error> {
-    if !yes && (json || !console.input_terminal) {
+    if consent == Consent::Ask && (json || !console.input_terminal) {
         return Err(Error::usage(
             "clearing logs requires --yes in non-interactive or --json mode",
         ));
@@ -479,7 +529,7 @@ fn run_clear(
         })
         .collect();
 
-    if !yes && !selected.is_empty() {
+    if consent == Consent::Ask && !selected.is_empty() {
         let prompt = match selected.as_slice() {
             [file] => format!(
                 "Truncate {} and remove rotated backups?",
@@ -497,24 +547,26 @@ fn run_clear(
         }
     }
 
-    let cleared = clear::clear(&selected)?;
+    let dry_run = consent == Consent::DryRun;
+    let cleared = clear::clear(&selected, dry_run)?;
     let out = &mut console.out;
     let written = match selected.as_slice() {
         [file] if json => write_json(
             out,
             &ClearedFile {
-                cleared: true,
+                cleared: !dry_run,
                 path: file.path(),
             },
         ),
         _ if json => write_json(
             out,
             &ClearedFiles {
-                cleared: true,
+                cleared: !dry_run,
                 files: cleared,
             },
         ),
         _ if cleared.is_empty() => writeln!(out, "No log files to clear."),
+        _ if dry_run => write_planned(out, &cleared),
         _ => writeln!(out, "Cleared {} log file(s).", cleared.len()),
     };
     return written

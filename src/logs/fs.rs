@@ -3,6 +3,8 @@
 
 use std::fs::{self, File, Metadata};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str;
 
@@ -25,6 +27,18 @@ pub(super) fn open_regular(path: &Path, access: Access) -> io::Result<Option<Fil
         return Ok(None);
     };
     return directory.open(path, access);
+}
+
+// Whether no name is left for the open `file`.
+#[cfg(unix)]
+pub(super) fn is_removed(file: &File) -> io::Result<bool> {
+    return Ok(file.metadata()?.nlink() == 0);
+}
+
+// Windows does not tell, so a file that was not found is taken to be gone.
+#[cfg(not(unix))]
+pub(super) fn is_removed(_file: &File) -> io::Result<bool> {
+    return Ok(true);
 }
 
 // What `path` names now, without following a link in the last component.

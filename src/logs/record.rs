@@ -83,6 +83,8 @@ pub(super) enum Origin {
     Plain,
     // Read by the application's parser.
     Parsed,
+    // Read by the parser from a line that is itself a JSON object.
+    ParsedJson,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,12 +127,7 @@ impl Record {
 
     // `None` when `line` is not one JSON object in UTF-8.
     pub(super) fn json(line: &[u8]) -> Option<Self> {
-        let text = str::from_utf8(line.trim_ascii()).ok()?;
-        if !text.starts_with('{') {
-            return None;
-        }
-
-        let mut fields: Map<String, Value> = serde_json::from_str(text).ok()?;
+        let (text, mut fields) = json_object(line)?;
         let time = take(&mut fields, &TIME_KEYS, parse_record_time);
         let level = take(&mut fields, &LEVEL_KEYS, Level::from_record);
         let component = take(&mut fields, &COMPONENT_KEYS, |value| {
@@ -152,6 +149,15 @@ impl Record {
             continuation: Vec::new(),
         });
     }
+}
+
+// The text and members of a line that is one JSON object in UTF-8.
+pub(super) fn json_object(line: &[u8]) -> Option<(&str, Map<String, Value>)> {
+    let text = str::from_utf8(line.trim_ascii()).ok()?;
+    if !text.starts_with('{') {
+        return None;
+    }
+    return Some((text, serde_json::from_str(text).ok()?));
 }
 
 // Removes and returns the first of `keys` whose value `read` understands.

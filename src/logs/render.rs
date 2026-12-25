@@ -66,6 +66,8 @@ pub(super) struct Renderer {
     pub(super) verbose: bool,
     pub(super) relative: bool,
     pub(super) time_only: bool,
+    // Fields that only verbose text shows.
+    pub(super) hidden_fields: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -90,7 +92,10 @@ impl Renderer {
             return Ok(self.text(record));
         }
 
-        let stored = if record.origin == Origin::Json {
+        // A stored object is shown as written, unless lines that follow it belong to it.
+        let as_written = record.origin == Origin::Json
+            || record.origin == Origin::ParsedJson && record.continuation.is_empty();
+        let stored = if as_written {
             record.raw.clone()
         } else {
             escape_json(&serde_json::to_string(&Normalized {
@@ -227,7 +232,7 @@ impl Renderer {
             let noise = PRUNED.contains(&key.as_str())
                 || value.is_null()
                 || value.as_str().is_some_and(str::is_empty);
-            if self.verbose || !noise {
+            if self.verbose || !noise && !self.hidden_fields.contains(key) {
                 tokens.push(self.field(key, value));
             }
         }

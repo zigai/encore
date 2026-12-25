@@ -1,11 +1,12 @@
 use std::fs;
+use std::io;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 
-use encore::logs::{Journal, Layout, LogFile, Source};
+use encore::logs::{Console, Journal, Layout, LogFile, Source};
 
 use super::pty::LIMIT;
 use super::{Run, Terminal, layout, run, run_on};
@@ -64,6 +65,7 @@ fn clear_empties_the_file_in_place_and_removes_only_its_backups() {
         fs::metadata(path.join("app.log")).expect("stat").ino(),
         inode
     );
+
     for name in unrelated {
         assert_eq!(read(&path.join(name)), name);
     }
@@ -80,9 +82,11 @@ fn clear_in_time(source: Source) -> Run {
 fn clear_refuses_links_and_special_files() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path();
+
     for name in ["linked", "piped", "backup", "real"] {
         fs::create_dir_all(path.join(name)).expect("mkdir");
     }
+
     write(path, &["target"]);
     write(&path.join("real"), &["app.log", "app.log.1"]);
 
@@ -117,6 +121,7 @@ fn clear_needs_consent() {
     let path = directory.path();
     let fill = || write(path, &["app.log", "app.log.1"]);
     fill();
+
     let source = source(path);
     let untouched = || {
         assert_eq!(read(&path.join("app.log")), "app.log");
@@ -170,6 +175,7 @@ fn clear_takes_only_the_selected_components_and_nothing_by_mistake() {
     let path = directory.path();
     let fill = || write(path, &["sync.log", "sync.log.1", "api.log", "api.log.1"]);
     fill();
+
     let source = Source::files([
         LogFile::new(path.join("sync.log")).component("sync"),
         LogFile::new(path.join("api.log")).component("api"),
@@ -191,6 +197,7 @@ fn clear_takes_only_the_selected_components_and_nothing_by_mistake() {
     assert_eq!(read(&path.join("sync.log")), "sync.log");
 
     fill();
+
     let json = cleared(&["clear", "-y", "--json"]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&json.out).expect("json"),
@@ -213,4 +220,56 @@ fn clear_takes_only_the_selected_components_and_nothing_by_mistake() {
     let journal = Source::journal(Journal::unit("demo.service"));
     let shown = run_on(&layout, &journal, &["clear", "-y"], &Terminal::default());
     assert_eq!(shown.failure().0, 1);
+}
+
+#[test]
+fn a_dry_run_names_what_clear_would_touch_and_changes_nothing() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path();
+    write(path, &["sync.log", "sync.log.1", "api.log.2", "other.log"]);
+    // `api.log` itself is missing.
+    let source = Source::files([
+        LogFile::new(path.join("sync.log")).component("sync"),
+        LogFile::new(path.join("api.log")).component("api"),
+    ]);
+    let before = names(path);
+    let dry = |args: &[&str]| {
+        let layout = layout();
+        let matches = layout
+            .command()
+            .try_get_matches_from([&["logs"], args].concat())
+            .expect("arguments parse");
+        let mut input = io::empty();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        // Neither a terminal nor `--yes`.
+        let mut console = Console::new(&mut input, &mut out, &mut err);
+        let request = layout.request(&matches).expect("request");
+        request
+            .dry_run(true)
+            .run(&source, &mut console)
+            .expect("dry run");
+        assert!(err.is_empty(), "{args:?}");
+
+        return String::from_utf8(out).expect("utf-8");
+    };
+    let shown = |name: &str| return format!("Would clear {}", path.join(name).display());
+
+    assert_eq!(
+        dry(&["clear"]).lines().collect::<Vec<_>>(),
+        [shown("sync.log"), shown("sync.log.1"), shown("api.log.2")]
+    );
+    let json: serde_json::Value = serde_json::from_str(&dry(&["clear", "--json"])).expect("JSON");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "cleared": false,
+            "files": [path.join("sync.log"), path.join("sync.log.1"), path.join("api.log.2")],
+        })
+    );
+    assert_eq!(names(path), before);
+    for name in &before {
+        assert_eq!(read(&path.join(name)), *name);
+    }
+
+    assert_eq!(dry(&["path"]).lines().count(), 2);
 }

@@ -152,6 +152,17 @@ impl Failure {
         return self;
     }
 
+    /// Puts `text: ` before the message and keeps everything else, including a
+    /// [`pretty`](Failure::pretty) report.
+    #[must_use]
+    pub fn context(mut self, text: impl Into<String>) -> Self {
+        let mut message = text.into();
+        message.push_str(": ");
+        message.push_str(&self.message);
+        self.message = message;
+        return self;
+    }
+
     /// Sets a hint printed after the message.
     #[must_use]
     pub fn hint(mut self, hint: impl Into<String>) -> Self {

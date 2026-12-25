@@ -250,7 +250,14 @@ fn nothing_is_lost_or_repeated_when_the_files_change() {
             "anew",
         ]
     );
-    assert_eq!(warnings, "");
+    // Only the truncation: replacing and removing the file are not a rotation.
+    assert_eq!(
+        warnings,
+        format!(
+            "warning: truncated {} (reading it from the start)\n",
+            path.display()
+        )
+    );
 }
 
 #[test]
@@ -464,5 +471,60 @@ fn parsed_records_appended_while_following_keep_their_continuations() {
         screen
             .text()
             .contains("crash\n                           trace\n")
+    );
+}
+
+#[test]
+fn a_truncated_file_is_reported_once_and_read_from_its_start() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("app.log");
+    append(&path, &(record("start") + &record("second")));
+
+    let follower = Follower::start(&Source::file(LogFile::new(&path)), &[]);
+    let screen = follower.screen.clone();
+    let truncated = path.clone();
+    screen.once_printed("second", move || {
+        fs::write(&truncated, record("again")).expect("truncate");
+    });
+    screen.wait_for("again");
+
+    let (shown, warnings) = follower.finish();
+    assert_eq!(shown, ["start", "second", "again"]);
+    assert_eq!(
+        warnings,
+        format!(
+            "warning: truncated {} (reading it from the start)\n",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn rotating_twice_past_the_backups_between_two_looks_is_reported() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("app.log");
+    append(&path, &record("start"));
+
+    let follower = Follower::start(&Source::file(LogFile::new(&path)), &[]);
+    let screen = follower.screen.clone();
+    let rotated = path.clone();
+    screen.once_printed("start", move || {
+        // One backup is kept, so the second rotation removes the followed file.
+        let backup = PathBuf::from(format!("{}.1", rotated.display()));
+        for message in ["between", "last"] {
+            fs::rename(&rotated, &backup).expect("rotate");
+            append(&rotated, &record(message));
+        }
+    });
+    screen.wait_for("last");
+
+    let (shown, warnings) = follower.finish();
+    assert_eq!(shown, ["start", "between", "last"]);
+    assert_eq!(
+        warnings,
+        format!(
+            "warning: gap in {} (rotation may have removed records before they were read)\n",
+            path.display()
+        )
     );
 }

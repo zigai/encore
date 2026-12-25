@@ -1,6 +1,7 @@
 //! What file and journal sources share: turning lines into records and printing them.
 
 use std::io::{self, Write};
+use std::path::Path;
 
 use super::Error;
 use super::filter::Filter;
@@ -43,6 +44,14 @@ impl Output<'_> {
             self.err,
             "warning: skipped {origin}{at} ({reason})"
         ));
+    }
+
+    // Reports something that happened to a log while it was followed.
+    pub(super) fn notice(&mut self, event: &str, path: &Path, reason: &str) {
+        let path = path.to_string_lossy();
+        let path = escape_controls(&path);
+        // Nothing can be done when the warning cannot be written.
+        drop(writeln!(self.err, "warning: {event} {path} ({reason})"));
     }
 
     pub(super) fn warn_oversized(&mut self, origin: &str, number: Option<u64>) {

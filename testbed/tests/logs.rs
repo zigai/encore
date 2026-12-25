@@ -363,3 +363,185 @@ fn following_another_process_that_rotates_loses_and_repeats_nothing() {
 
     expect_through(3002);
 }
+
+/// The testbed as a log viewer with global `--output`, `--verbose` and `--dry-run`.
+fn viewer(args: &[&str], state: &Path) -> Command {
+    let mut command = logs(args, state);
+    command.env("TESTBED_LOGS", "1");
+    return command;
+}
+
+#[test]
+fn a_global_output_flag_makes_every_logs_command_speak_json() {
+    let state = tempfile::tempdir().expect("tempdir");
+    append(state.path(), "first");
+    let shown = |args: &[&str]| {
+        let output = run(&mut viewer(args, state.path()));
+        assert_eq!(output.code(), 0, "{args:?}: {}", output.stderr);
+        return output.stdout;
+    };
+
+    for args in [
+        &["--output", "json", "logs"][..],
+        &["logs", "--output", "json"],
+        &["-o", "json", "logs", "--verbose"],
+        &["--output", "table", "logs", "--json"],
+    ] {
+        assert_eq!(shown(args), "{\"msg\":\"first\"}\n", "{args:?}");
+    }
+
+    let output = run(viewer(&["logs"], state.path()).env("VIEWER_OUTPUT", "json"));
+    assert_eq!(output.stdout, "{\"msg\":\"first\"}\n");
+
+    let path = state.path().join("testbed/testbed.log");
+    for args in [
+        &["--output", "json", "-v", "logs", "path"][..],
+        &["logs", "path", "--output", "json"],
+    ] {
+        let value: serde_json::Value = serde_json::from_str(&shown(args)).expect("JSON");
+        assert_eq!(value, serde_json::json!({ "path": path }), "{args:?}");
+    }
+
+    let value: serde_json::Value =
+        serde_json::from_str(&shown(&["--output", "json", "logs", "clear", "--yes"]))
+            .expect("JSON");
+    assert_eq!(value, serde_json::json!({ "cleared": true, "path": path }));
+
+    let refused = run(&mut viewer(&["logs", "clear", "-o", "json"], state.path()));
+    assert_eq!(refused.code(), 2);
+    let value: serde_json::Value = serde_json::from_str(&refused.stderr).expect("JSON");
+    assert_eq!(value["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn a_counted_verbose_flag_is_inherited_and_a_bad_level_is_a_usage_error() {
+    let state = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(state.path().join("testbed")).expect("mkdir");
+    fs::write(
+        state.path().join("testbed/testbed.log"),
+        "{\"msg\":\"one\",\"pid\":7}\n",
+    )
+    .expect("write");
+
+    for (args, expected) in [
+        (&["logs"][..], "INFO  one\n"),
+        (&["-v", "logs"], "INFO  one pid=7\n"),
+        (&["logs", "-vv"], "INFO  one pid=7\n"),
+    ] {
+        let output = run(&mut viewer(args, state.path()));
+        assert_eq!(output.stdout, expected, "{args:?}: {}", output.stderr);
+    }
+
+    let output = run(&mut viewer(&["-v", "logs", "path"], state.path()));
+    assert_eq!(output.code(), 0, "{}", output.stderr);
+
+    let bad = run(&mut viewer(&["logs", "--level", "loud"], state.path()));
+    assert_eq!(bad.code(), 2);
+    assert_eq!(bad.stdout, "");
+    assert!(
+        bad.stderr.contains("trace, debug, info, warn, error"),
+        "{}",
+        bad.stderr
+    );
+    let help = run(&mut viewer(&["logs", "--help"], state.path()));
+    let listed = help.stdout.matches("trace, debug, info, warn").count();
+    assert_eq!(listed, 1, "{}", help.stdout);
+}
+
+/// Fills the log with `count` records and a line that is warned about.
+fn fill(state: &Path, count: u32) {
+    for number in 1..=count {
+        append(state, &format!("record-{number}."));
+    }
+
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(state.join("testbed/testbed.log"))
+        .expect("open log");
+    writeln!(file, "not json").expect("append");
+}
+
+/// Runs the viewer on a terminal of 24 lines with a pager that marks its lines.
+fn on_terminal(args: &[&str], state: &Path) -> String {
+    let mut command = viewer(args, state);
+    command.env("PAGER", "sed s/^/PAGED:/");
+    let mut terminal = Terminal::spawn(&mut command);
+    let (status, text) = terminal.finish();
+    assert_eq!(status.code(), Some(0), "{args:?}: {text:?}");
+
+    return text;
+}
+
+#[test]
+fn only_long_text_history_on_a_terminal_is_paged() {
+    let state = tempfile::tempdir().expect("tempdir");
+    fill(state.path(), 40);
+
+    let paged = on_terminal(&["logs"], state.path());
+    assert_eq!(paged.matches("PAGED:").count(), 40, "{paged:?}");
+    // Colored as without a pager, and the warning does not go through it.
+    assert!(paged.contains("PAGED:\x1b["), "{paged:?}");
+    assert!(paged.contains("warning: skipped"), "{paged:?}");
+    assert!(!paged.contains("PAGED:warning"), "{paged:?}");
+
+    for args in [&["logs", "-n", "5"][..], &["logs", "--output", "json"]] {
+        let direct = on_terminal(args, state.path());
+        assert!(direct.contains("record-40."), "{args:?}: {direct:?}");
+        assert!(!direct.contains("PAGED:"), "{args:?}: {direct:?}");
+    }
+
+    let piped = run(viewer(&["logs"], state.path()).env("PAGER", "sed s/^/PAGED:/"));
+    assert_eq!(piped.stdout.lines().count(), 40, "{}", piped.stdout);
+    assert!(!piped.stdout.contains("PAGED:"), "{}", piped.stdout);
+
+    let mut command = viewer(&["logs", "-w"], state.path());
+    command.env("PAGER", "sed s/^/PAGED:/");
+    let mut terminal = Terminal::spawn(&mut command);
+    terminal.wait_for("record-40.");
+    terminal.type_bytes(CTRL_C);
+    let (_, followed) = terminal.finish();
+    assert!(!followed.contains("PAGED:"), "{followed:?}");
+}
+
+#[test]
+fn quitting_the_pager_of_logs_early_succeeds() {
+    let state = tempfile::tempdir().expect("tempdir");
+    // Far more than a pipe holds, so the pager leaves while it is being fed.
+    fs::create_dir_all(state.path().join("testbed")).expect("mkdir");
+    let content = "{\"msg\":\"line\"}\n".repeat(20_000);
+    fs::write(state.path().join("testbed/testbed.log"), content).expect("write");
+
+    let mut command = viewer(&["logs", "-a"], state.path());
+    command.env("PAGER", "head -n 1");
+    let mut terminal = Terminal::spawn(&mut command);
+    let (status, text) = terminal.finish();
+
+    assert_eq!(status.code(), Some(0), "{status:?}: {text:?}");
+    assert_eq!(text.matches("line").count(), 1, "{text:?}");
+}
+
+#[test]
+fn a_dry_run_of_clear_asks_nothing_on_a_terminal() {
+    let state = tempfile::tempdir().expect("tempdir");
+    let path = state.path().join("testbed/testbed.log");
+
+    let missing = run(&mut viewer(&["--dry-run", "logs", "clear"], state.path()));
+    assert_eq!(missing.code(), 0, "{}", missing.stderr);
+    assert_eq!(missing.stdout, "No log files to clear.\n");
+    let missing = run(&mut viewer(
+        &["--dry-run", "-o", "json", "logs", "clear"],
+        state.path(),
+    ));
+    let value: serde_json::Value = serde_json::from_str(&missing.stdout).expect("JSON");
+    assert_eq!(value, serde_json::json!({ "cleared": false, "path": path }));
+
+    append(state.path(), "kept");
+
+    let stored = fs::read_to_string(&path).expect("read");
+    let mut terminal = Terminal::spawn(&mut viewer(&["logs", "clear", "--dry-run"], state.path()));
+    let (status, text) = terminal.finish();
+
+    assert_eq!(status.code(), Some(0), "{text:?}");
+    assert_eq!(text, format!("Would clear {}\r\n", path.display()));
+    assert_eq!(fs::read_to_string(&path).expect("read"), stored);
+}

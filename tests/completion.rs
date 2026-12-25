@@ -13,6 +13,8 @@ use encore::cli::{
     self, EXIT_ERROR, EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, PrepareOptions,
 };
 use encore::completion::{Completion, Shell};
+#[cfg(feature = "logs")]
+use encore::logs::Layout;
 use tempfile::TempDir;
 
 const SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
@@ -399,4 +401,19 @@ fn the_offered_shells_get_a_script_and_others_an_error() {
         "sample-tool completion powershell",
     );
     assert_eq!(output.exit_code, EXIT_USAGE, "{}", output.stdout);
+}
+
+#[cfg(feature = "logs")]
+#[test]
+fn bash_offers_the_levels_of_logs() {
+    let command = Command::new("sample-tool").subcommand(Layout::new().command());
+    let script = script(command, Completion::Command, "bash");
+
+    for flag in ["--level", "-l"] {
+        assert_eq!(
+            candidates(&script, &["sample-tool", "logs", flag, ""]),
+            ["trace", "debug", "info", "warn", "error"],
+            "{flag}"
+        );
+    }
 }

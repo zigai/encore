@@ -77,7 +77,21 @@ fn matches_field(filter: &FieldFilter, record: &Record) -> bool {
             _ => None,
         };
     });
-    return (actual.as_deref() == Some(filter.value.as_str())) != filter.negated;
+    let equal = actual.is_some_and(|actual| {
+        if filter.key == "level" {
+            return level_name(&actual) == level_name(&filter.value);
+        }
+        return actual == filter.value;
+    });
+    return equal != filter.negated;
+}
+
+// A level as `--level` compares it.
+fn level_name(text: &str) -> String {
+    return text.parse::<Level>().map_or_else(
+        |_| return text.trim().to_ascii_lowercase(),
+        |level| return level.name().to_owned(),
+    );
 }
 
 fn grep(pattern: &Regex, record: &Record) -> bool {

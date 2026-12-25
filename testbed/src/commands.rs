@@ -97,6 +97,8 @@ struct FailArgs {
     kind: Kind,
     #[arg(long, help = "Ask for a JSON report from inside the handler")]
     report_json: bool,
+    #[arg(long, help = "Put text before the message")]
+    context: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -151,7 +153,7 @@ fn version() -> VersionInfo {
 
 // `TESTBED_RUNTIME` builds the same CLI as a `Command` with one more subcommand.
 pub(super) fn run() -> ExitCode {
-    if let Some(code) = completion::run() {
+    if let Some(code) = completion::run().or_else(logs::run) {
         return code;
     }
 
@@ -428,7 +430,13 @@ fn fail(args: &FailArgs) -> io::Result<AppError> {
             return Ok(AppError::Other(format!("{}: {cause}", args.message).into()));
         }
         Kind::BrokenPipe => {
-            return Ok(io::Error::from(io::ErrorKind::BrokenPipe).into());
+            let error = io::Error::from(io::ErrorKind::BrokenPipe);
+
+            if let Some(context) = &args.context {
+                let failure = Failure::from_chain(&error).context(context);
+                return Ok(AppError::Failure(Box::new(failure)));
+            }
+            return Ok(error.into());
         }
         Kind::Confirm => {
             return Ok(AppError::Other(Box::new(
@@ -444,6 +452,9 @@ fn fail(args: &FailArgs) -> io::Result<AppError> {
     }
     if let Some(exit_code) = args.exit_code {
         failure = failure.exit_code(exit_code);
+    }
+    if let Some(context) = &args.context {
+        failure = failure.context(context);
     }
     return Ok(AppError::Failure(Box::new(failure)));
 }
