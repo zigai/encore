@@ -613,6 +613,7 @@ fn truncation_keeps_characters_and_emoji_sequences_whole() {
         ),
         ("combining accent", "cafe\u{301}teria", 5, "cafe\u{301}…"),
         ("spacing vowel sign", "काकाका", 4, "का…"),
+        ("consonants joined by a virama", "क्षक्षक्ष", 4, "क्ष…"),
         (
             "style before an accent",
             "cafe\x1b[31m\u{301}teria",
