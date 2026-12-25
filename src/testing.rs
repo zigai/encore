@@ -24,6 +24,8 @@ use crate::cli::{
     ExitOutput, JsonError, ParseOutcome, PrepareOptions, parse_from_with, prepare_with,
     validate_command_tree,
 };
+#[cfg(feature = "completion")]
+use crate::completion;
 
 const UNKNOWN_FLAG: &str = "--encore-nonexistent-flag";
 const HEADING_THRESHOLD: usize = 20;
@@ -56,6 +58,8 @@ pub enum Rule {
     PlainFlag,
     /// Secrets are not accepted on the command line.
     SecretFlag,
+    /// The app has no `completion` command or `--completion` flag besides encore's.
+    Completion,
     /// A command does not redefine an inherited global flag.
     ShadowedGlobalFlag,
     /// Command names contain no `:`.
@@ -169,7 +173,8 @@ impl<F: Fn() -> Command> Contract<F> {
         return self;
     }
 
-    /// Skips completion checks. There are none until encore provides completion.
+    /// Checks the command without the completion that
+    /// [`prepare_options`](Contract::prepare_options) asks for.
     #[must_use]
     pub fn skip_completion(mut self) -> Self {
         self.skip_completion = true;
@@ -198,8 +203,20 @@ impl<F: Fn() -> Command> Contract<F> {
     ///
     /// Panics with Clap's own message if Clap rejects the command tree.
     pub fn check(&self) -> Result<(), Vec<Violation>> {
-        let prepared = prepare_with((self.factory)(), self.options.clone());
+        let prepared = prepare_with((self.factory)(), self.probe_options());
         prepared.clone().debug_assert();
+        #[cfg(feature = "completion")]
+        if let Some(message) = self
+            .probe_options()
+            .completion
+            .and_then(|style| return completion::conflict(&prepared, style))
+        {
+            return Err(vec![Violation {
+                command: prepared.get_name().to_owned(),
+                rule: Rule::Completion,
+                message,
+            }]);
+        }
         let mut built = prepared.clone();
         built.build();
 
@@ -254,6 +271,19 @@ impl<F: Fn() -> Command> Contract<F> {
         assert!(violations.is_empty(), "CLI contract violations:\n{details}");
     }
 
+    fn probe_options(&self) -> PrepareOptions {
+        #[cfg_attr(
+            not(feature = "completion"),
+            expect(unused_mut, reason = "only completion changes the options")
+        )]
+        let mut options = self.options.clone();
+        #[cfg(feature = "completion")]
+        if self.skip_completion {
+            options.completion = None;
+        }
+        return options;
+    }
+
     fn probe(&self, node: &Node<'_>, extra: &[&str]) -> Probe {
         let command = (self.factory)();
         let mut args: Vec<OsString> = Vec::new();
@@ -264,7 +294,7 @@ impl<F: Fn() -> Command> Contract<F> {
         args.extend(extra.iter().map(OsString::from));
 
         PROBE_COMMAND.set(Some(command));
-        return match parse_from_with::<Matches, _, _>(args, self.options.clone()) {
+        return match parse_from_with::<Matches, _, _>(args, self.probe_options()) {
             ParseOutcome::Parsed(_) => Probe::Parsed,
             ParseOutcome::Exit(output) => Probe::Exit(output),
         };

@@ -14,6 +14,8 @@ use clap::{Arg, ArgAction, ArgMatches, Command, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(feature = "completion")]
+use crate::completion::{self, Completion};
 use crate::term::escape_bidi;
 use crate::version::VersionInfo;
 
@@ -49,6 +51,10 @@ pub struct PrepareOptions {
     pub default_action_root: bool,
     /// Version of the root command, which adds `-V` and `--version` to it.
     pub version: Option<VersionInfo>,
+    /// Offers shell completion scripts, which encore's parse functions and runner
+    /// answer.
+    #[cfg(feature = "completion")]
+    pub completion: Option<Completion>,
 }
 
 impl PrepareOptions {
@@ -58,6 +64,8 @@ impl PrepareOptions {
         return Self {
             default_action_root: false,
             version: None,
+            #[cfg(feature = "completion")]
+            completion: None,
         };
     }
 
@@ -91,7 +99,13 @@ pub fn prepare(cmd: Command) -> Command {
 /// Normalizes a Clap [`Command`] tree with explicit [`PrepareOptions`].
 #[must_use]
 pub fn prepare_with(cmd: Command, opts: PrepareOptions) -> Command {
-    return prepare_node(cmd, true, &opts);
+    let prepared = prepare_node(cmd, true, &opts);
+
+    #[cfg(feature = "completion")]
+    if let Some(style) = opts.completion {
+        return completion::offer(prepared, style);
+    }
+    return prepared;
 }
 
 fn prepare_node(cmd: Command, is_root: bool, opts: &PrepareOptions) -> Command {
@@ -415,6 +429,8 @@ pub(crate) fn parse_invocation<T>(
     extract: impl FnOnce(ArgMatches) -> Result<T, clap::Error>,
 ) -> (Invocation, ParseOutcome<T>) {
     let version = opts.version.clone();
+    #[cfg(feature = "completion")]
+    let style = opts.completion;
     let cmd = prepare_with(cmd, opts);
 
     let mut built = cmd.clone();
@@ -428,6 +444,13 @@ pub(crate) fn parse_invocation<T>(
         command_path: scan.cmd_path.clone(),
         usage: scan.leaf_cmd.clone().render_usage().to_string(),
     };
+
+    #[cfg(feature = "completion")]
+    if let Some(output) = style.and_then(|style| {
+        return completion_output(&cmd, args, style, &scan, version.as_ref());
+    }) {
+        return (invocation, ParseOutcome::Exit(output));
+    }
 
     if let Some(help_text) = scan.help_subcommand_output.take() {
         let outcome = ParseOutcome::Exit(ExitOutput {
@@ -443,6 +466,49 @@ pub(crate) fn parse_invocation<T>(
         Err(err) => ParseOutcome::Exit(format_clap_error(&scan, &err, version.as_ref())),
     };
     return (invocation, outcome);
+}
+
+#[cfg(feature = "completion")]
+fn completion_output(
+    cmd: &Command,
+    args: &[OsString],
+    style: Completion,
+    scan: &CommandScan<'_>,
+    version: Option<&VersionInfo>,
+) -> Option<ExitOutput> {
+    if let Some(message) = completion::conflict(cmd, style) {
+        let stderr = if scan.json_mode {
+            JsonError::new(CODE_INTERNAL_ERROR, message).to_json_pretty_line()
+        } else {
+            format!("{}: {message}\n", scan.root_cmd.get_name())
+        };
+        return Some(ExitOutput {
+            stdout: String::new(),
+            stderr,
+            exit_code: EXIT_ERROR,
+        });
+    }
+
+    let request = completion::Request {
+        command: scan
+            .commands
+            .get(1)
+            .map(|command| return command.get_name()),
+        flag_value: scan.completion_value.as_deref(),
+        help: scan
+            .seen
+            .iter()
+            .any(|seen| return matches!(seen.arg.get_action(), ArgAction::Help)),
+    };
+    let answer = completion::answer(cmd, args, style, &request)?;
+    return Some(match answer {
+        Ok(stdout) => ExitOutput {
+            stdout,
+            stderr: String::new(),
+            exit_code: EXIT_OK,
+        },
+        Err(error) => format_clap_error(scan, &error, version),
+    });
 }
 
 // Help that encore renders itself must name the binary the way clap would.
@@ -470,6 +536,8 @@ struct CommandScan<'cmd> {
     commands: Vec<&'cmd Command>,
     seen: Vec<SeenArg<'cmd>>,
     args: &'cmd [OsString],
+    #[cfg(feature = "completion")]
+    completion_value: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -507,6 +575,8 @@ struct Scanner<'cmd> {
     json_flag: Option<bool>,
     commands: Vec<&'cmd Command>,
     seen: Vec<SeenArg<'cmd>>,
+    #[cfg(feature = "completion")]
+    completion_value: Option<String>,
 }
 
 impl<'cmd> Scanner<'cmd> {
@@ -524,6 +594,8 @@ impl<'cmd> Scanner<'cmd> {
             json_flag: None,
             commands: vec![root],
             seen: Vec::new(),
+            #[cfg(feature = "completion")]
+            completion_value: None,
         };
     }
 
@@ -749,6 +821,10 @@ impl<'cmd> Scanner<'cmd> {
     }
 
     fn see_value(&mut self, arg: &Arg, value: &str) {
+        #[cfg(feature = "completion")]
+        if arg.get_id() == completion::argument_id() {
+            self.completion_value = Some(value.to_owned());
+        }
         if is_json_format_arg(arg) {
             self.json_flag = Some(value.eq_ignore_ascii_case("json"));
         }
@@ -908,6 +984,8 @@ fn scan_command_args<'cmd>(built: &'cmd Command, args: &'cmd [OsString]) -> Comm
         commands: scanner.commands,
         seen: scanner.seen,
         args,
+        #[cfg(feature = "completion")]
+        completion_value: scanner.completion_value,
     };
 }
 

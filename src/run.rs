@@ -22,6 +22,8 @@ use crate::cli::{
     self, CODE_INTERNAL_ERROR, CODE_INVALID_ARGUMENT, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE,
     EXIT_USAGE, Invocation, JsonError, ParseOutcome, PrepareOptions,
 };
+#[cfg(feature = "completion")]
+use crate::completion::Completion;
 pub use crate::signal::{BrokenPipePolicy, Shutdown, Signal};
 use crate::term::{self, ConfirmError, QuietPanics, SavedMode};
 use crate::version::VersionInfo;
@@ -290,6 +292,14 @@ impl<T, E> App<T, E> {
     #[must_use]
     pub const fn default_action_root(mut self) -> Self {
         self.options.default_action_root = true;
+        return self;
+    }
+
+    /// Offers shell completion scripts as a command or a flag.
+    #[cfg(feature = "completion")]
+    #[must_use]
+    pub const fn completion(mut self, style: Completion) -> Self {
+        self.options.completion = Some(style);
         return self;
     }
 

@@ -18,6 +18,8 @@ use encore::term::{self, CursorGuard};
 use encore::version::VersionInfo;
 use signal_hook::flag;
 
+use crate::completion;
+
 #[derive(Debug, Parser)]
 #[command(name = "testbed", about = "Exercises the encore runner")]
 struct Cli {
@@ -129,6 +131,10 @@ fn into_failure(error: AppError) -> Failure {
 
 // `TESTBED_RUNTIME` builds the same CLI as a `Command` with one more subcommand.
 pub(super) fn run() -> ExitCode {
+    if let Some(code) = completion::run() {
+        return code;
+    }
+
     let version = VersionInfo::new("1.2.3");
 
     // Guards restore the terminal without the runner too.

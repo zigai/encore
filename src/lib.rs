@@ -1,9 +1,12 @@
 //! Opinionated Clap CLI companion library with an entry point that handles errors, exit
 //! codes and signals, help and error boundaries, version output, terminal mechanics,
 //! job-control paging, thin-rule console tables, XDG paths, and `doctor` diagnostics.
+//! The `completion` feature adds shell completion scripts.
 //! The `testing` feature adds contract tests for a CLI.
 
 pub mod cli;
+#[cfg(feature = "completion")]
+pub mod completion;
 pub mod doctor;
 pub mod editor;
 pub mod files;

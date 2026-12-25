@@ -8,7 +8,7 @@ publish = false
 
 [target.'cfg(unix)'.dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-encore = { path = ".." }
+encore = { path = "..", features = ["completion"] }
 libc = "0.2"
 signal-hook = { version = "0.4", default-features = false }
 
