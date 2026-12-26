@@ -324,9 +324,35 @@ fn empty(table: &Table, at: &[Segment]) -> Empty {
         (Item::Table(child), None) if child.is_empty() => child
             .span()
             .map_or(Empty::Gone, |span| return Empty::Header(span.start)),
+        (Item::ArrayOfTables(tables), Some((Segment::Index(index), after)))
+            if !after.is_empty() =>
+        {
+            tables
+                .get(*index)
+                .map_or(Empty::Gone, |child| return empty(child, after))
+        }
+        (Item::Value(value), Some(_)) => empty_inline(value, rest),
         (Item::Value(Value::InlineTable(child)), None) if child.is_empty() => Empty::Value,
         _ => Empty::No,
     };
+}
+
+fn empty_inline(value: &Value, at: &[Segment]) -> Empty {
+    let Some((segment, rest)) = at.split_first() else {
+        return match value {
+            Value::InlineTable(child) if child.is_empty() => Empty::Value,
+            _ => Empty::No,
+        };
+    };
+    let next = match (value, segment) {
+        (Value::InlineTable(table), Segment::Key(name)) => table.get(name),
+        (Value::Array(array), Segment::Index(index)) => array.get(*index),
+        _ => return Empty::No,
+    };
+    let Some(next) = next else {
+        return Empty::Gone;
+    };
+    return empty_inline(next, rest);
 }
 
 fn remove(table: &mut dyn TableLike, at: &[Segment]) -> Result<(), EditError> {

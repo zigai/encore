@@ -7,9 +7,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgAction, Command, CommandFactory, Parser};
-use encore::config::{Config, ConfigArgs, ConfigError, Layer, Loader, Setting};
+use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser};
+use encore::config::{CommandArgs, Config, ConfigArgs, ConfigError, Layer, Loader, Setting};
 use encore::doctor::{self, CheckStatus, Doctor};
+use encore::run::{App, Failure};
 use encore::version::VersionInfo;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -901,4 +902,43 @@ fn doctor_runs_when_loading_fails_and_prints_no_value() {
     let json = doctor::render_json(&found, &render).unwrap();
     assert!(!text.contains(CANARY), "{text}");
     assert!(!json.contains(CANARY), "{json}");
+}
+
+#[test]
+fn unset_removes_empty_nested_inline_tables() {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Host {
+        url: String,
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Nested {
+        hosts: BTreeMap<String, Host>,
+    }
+
+    let sandbox = Sandbox::new();
+    sandbox.user("hosts = { prod = { url = \"https://a\" } }\n");
+    let loader = sandbox.loader_of::<Nested>(&[]);
+    let matches = loader
+        .command()
+        .try_get_matches_from(["config", "unset", "hosts.prod.url"])
+        .expect("matches");
+    let args = CommandArgs::from_arg_matches(&matches).expect("args");
+
+    let code = App::command(Command::new("demo").about("demo")).run_from(
+        ["demo"],
+        |_, context| -> Result<(), Failure> {
+            return loader.run(&args, context);
+        },
+    );
+    assert_eq!(code, 0);
+
+    let loaded = loader.load().expect("load");
+    assert!(loaded.value().hosts.is_empty());
+    assert_eq!(
+        fs::read_to_string(sandbox.path("home/.config/app/config.toml")).expect("read"),
+        ""
+    );
 }
