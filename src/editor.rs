@@ -11,7 +11,7 @@ use tempfile::TempPath;
 use thiserror::Error;
 
 use crate::cli::{EXIT_USAGE, exit_code_for_io};
-use crate::pager::resolve_pager_command;
+use crate::pager::{PagerCommand, parse_command};
 use crate::process::{ProcessGroup, ProcessOptions};
 use crate::signal::UnlinkOnExit;
 
@@ -152,14 +152,17 @@ pub fn edit_with(text: &str, options: &EditOptions) -> Result<String, EditError>
 
     let file = EditFile::create(text, &options.extension)?;
 
+    // The pager and the editor split their variables by the same quoting rules.
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(env::var_os)
-        .map(|value| return value.to_string_lossy().into_owned())
-        .find(|value| return !value.trim().is_empty())
-        .unwrap_or_else(|| return FALLBACK_EDITOR.to_owned());
-    // The pager and the editor split their variables by the same quoting rules.
-    let editor = resolve_pager_command(Some(&editor));
+        .find_map(|value| return parse_command(&value.to_string_lossy()))
+        .unwrap_or_else(|| {
+            return PagerCommand {
+                program: FALLBACK_EDITOR.to_owned(),
+                args: Vec::new(),
+            };
+        });
 
     let mut command = Command::new(&editor.program);
     command.args(&editor.args).arg(&file.path);

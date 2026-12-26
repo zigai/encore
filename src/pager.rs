@@ -53,20 +53,26 @@ pub struct PagerCommand {
 /// Falls back to `less -FIRX` only when `pager_env` is `None` or blank.
 #[must_use]
 pub fn resolve_pager_command(pager_env: Option<&str>) -> PagerCommand {
-    if let Some(raw) = pager_env {
-        let tokens = split_command(raw);
-        if let Some((program, rest)) = tokens.split_first() {
-            return PagerCommand {
-                program: program.clone(),
-                args: rest.to_vec(),
-            };
-        }
+    if let Some(command) = pager_env.and_then(parse_command) {
+        return command;
     }
 
     return PagerCommand {
         program: "less".to_owned(),
         args: vec!["-FIRX".to_owned()],
     };
+}
+
+pub(crate) fn parse_command(raw: &str) -> Option<PagerCommand> {
+    let tokens = split_command(raw);
+    let (program, rest) = tokens.split_first()?;
+    if program.is_empty() {
+        return None;
+    }
+    return Some(PagerCommand {
+        program: program.clone(),
+        args: rest.to_vec(),
+    });
 }
 
 /// Returns `true` when `content` should be routed through a pager.
@@ -265,7 +271,7 @@ fn split_command(input: &str) -> Vec<String> {
         }
     }
 
-    if double_escaped {
+    if escaped || double_escaped {
         current.push('\\');
     }
 

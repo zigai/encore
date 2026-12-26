@@ -31,6 +31,9 @@ fn resolve_pager_honors_env_as_is_and_falls_back_to_less_firx() {
 
     let blank = resolve_pager_command(Some("   "));
     assert_eq!(blank, unset);
+    assert_eq!(resolve_pager_command(Some("''")), unset);
+    assert_eq!(resolve_pager_command(Some("\"\"")), unset);
+    assert_eq!(resolve_pager_command(Some("'' -R")), unset);
 
     let cat = resolve_pager_command(Some("cat"));
     assert_eq!(
@@ -88,4 +91,8 @@ fn double_quoted_backslash_preserves_literal_before_ordinary_chars() {
 
     let trailing_backslash = resolve_pager_command(Some("\"abc\\"));
     assert_eq!(trailing_backslash.program, "abc\\");
+
+    let bare_backslash = resolve_pager_command(Some("\\"));
+    assert_eq!(bare_backslash.program, "\\");
+    assert!(bare_backslash.args.is_empty());
 }
