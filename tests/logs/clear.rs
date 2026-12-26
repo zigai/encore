@@ -102,10 +102,6 @@ fn clear_refuses_links_and_special_files() {
     symlink(path.join("real"), path.join("alias")).expect("symlink");
 
     for name in ["linked", "piped", "backup", "alias"] {
-        let shown = clear_in_time(source(&path.join(name)));
-        assert_eq!(shown.failure().0, 1, "{name}");
-        assert_eq!(shown.out, "", "{name}");
-
         let layout = layout();
         let matches = layout
             .command()
@@ -121,6 +117,14 @@ fn clear_refuses_links_and_special_files() {
             .run(&source(&path.join(name)), &mut console);
         assert!(result.is_err(), "dry run accepted {name}");
         assert!(out.is_empty(), "{name}");
+
+        if name == "backup" {
+            assert_eq!(read(&path.join("backup/app.log")), "app.log");
+        }
+
+        let shown = clear_in_time(source(&path.join(name)));
+        assert_eq!(shown.failure().0, 1, "{name}");
+        assert_eq!(shown.out, "", "{name}");
     }
 
     assert_eq!(read(&path.join("target")), "target");
