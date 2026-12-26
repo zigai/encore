@@ -50,9 +50,12 @@ fn fake(directory: &Path, entries: &str, arriving: &str) -> String {
     let script = directory.join("journalctl");
     fs::write(&script, SCRIPT).expect("write script");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
     fs::write(directory.join("journal"), entries).expect("write journal");
     fs::write(directory.join("arriving"), arriving).expect("write entry");
+
     let system = env::var("PATH").expect("PATH");
+
     return format!("{}:{system}", directory.display());
 }
 
@@ -75,7 +78,6 @@ fn journal_entries_are_read_and_filtered_like_records() {
     .concat();
     let path = fake(directory.path(), &entries, "");
     let path = [("PATH", Path::new(&path))];
-
     let (out, err) = in_child("--utc -l warn -n 3", &path);
 
     assert_eq!(
@@ -170,6 +172,7 @@ fn journal_failures_say_what_is_wrong() {
     )
     .expect("write");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
     let (_, err) = in_child("-a", &[("PATH", path)]);
     assert!(
         err.starts_with("failed 1: journalctl failed") && err.ends_with("no such unit\\x1b[2J"),

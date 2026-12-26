@@ -127,10 +127,10 @@ pub(crate) fn escape_sequence_len(text: &str) -> usize {
                 break;
             }
         }
-        if let Some(&final_byte) = bytes.get(index) {
-            if (0x30..=0x7e).contains(&final_byte) {
-                return index + 1;
-            }
+        if let Some(&final_byte) = bytes.get(index)
+            && (0x30..=0x7e).contains(&final_byte)
+        {
+            return index + 1;
         }
         return index;
     }

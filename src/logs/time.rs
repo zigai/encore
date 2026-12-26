@@ -66,12 +66,14 @@ fn absolute(text: &str, bound: Bound, now: Timestamp, zone: &TimeZone) -> Option
             return instant(civil, zone);
         }
     }
+
     if let Ok(date) = Date::strptime("%Y-%m-%d", text) {
         return day_bound(date, bound, zone);
     }
     for format in ["%H:%M:%S", "%H:%M"] {
         if let Ok(clock) = Time::strptime(format, text) {
             let candidate = instant(today.to_datetime(clock), zone)?;
+
             if candidate <= now {
                 return Some(candidate);
             }
@@ -130,6 +132,7 @@ fn duration_seconds(text: &str) -> Option<f64> {
         total += number.parse::<f64>().ok()? * scale;
         rest = tail;
     }
+
     return Some(total);
 }
 

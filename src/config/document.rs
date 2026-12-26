@@ -130,11 +130,11 @@ pub(super) fn set(text: &str, at: &[Segment], value: Value) -> Result<String, Ed
                     }
                 },
             )?;
-            if let Some(name) = first.filter(|_| return !trailing.trim().is_empty()) {
-                if let Some(mut key) = document.as_table_mut().key_mut(name) {
-                    key.leaf_decor_mut().set_prefix(format!("{trailing}\n"));
-                    moved = true;
-                }
+            if let Some(name) = first.filter(|_| return !trailing.trim().is_empty())
+                && let Some(mut key) = document.as_table_mut().key_mut(name)
+            {
+                key.leaf_decor_mut().set_prefix(format!("{trailing}\n"));
+                moved = true;
             }
 
             if moved {
@@ -246,12 +246,12 @@ fn put_item(table: &mut dyn TableLike, inline: bool, name: &str, mut item: Item)
         let previous = last
             .and_then(|key| return table.get_mut(&key))
             .and_then(Item::as_value_mut);
-        if let (Some(previous), Some(value)) = (previous, item.as_value_mut()) {
-            if let Some(suffix) = previous.decor().suffix().cloned() {
-                previous.decor_mut().set_suffix("");
-                value.decor_mut().set_prefix(" ");
-                value.decor_mut().set_suffix(suffix);
-            }
+        if let (Some(previous), Some(value)) = (previous, item.as_value_mut())
+            && let Some(suffix) = previous.decor().suffix().cloned()
+        {
+            previous.decor_mut().set_suffix("");
+            value.decor_mut().set_prefix(" ");
+            value.decor_mut().set_suffix(suffix);
         }
     }
 

@@ -173,11 +173,11 @@ pub fn run_pager(pager_cmd: &PagerCommand, content: &str) -> io::Result<()> {
                 let _ = child.wait();
                 return Err(err);
             }
-        } else if let Err(err) = stdin.flush() {
-            if !is_broken_pipe(&err) {
-                let _ = child.wait();
-                return Err(err);
-            }
+        } else if let Err(err) = stdin.flush()
+            && !is_broken_pipe(&err)
+        {
+            let _ = child.wait();
+            return Err(err);
         }
     }
 

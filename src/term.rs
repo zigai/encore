@@ -75,22 +75,22 @@ where
     F: FnMut(&str) -> Option<V>,
     V: AsRef<OsStr>,
 {
-    if let Some(val) = get_env("NO_COLOR") {
-        if !val.as_ref().is_empty() {
-            return false;
-        }
+    if let Some(val) = get_env("NO_COLOR")
+        && !val.as_ref().is_empty()
+    {
+        return false;
     }
 
-    if let Some(val) = get_env("NOCOLOR") {
-        if !val.as_ref().is_empty() {
-            return false;
-        }
+    if let Some(val) = get_env("NOCOLOR")
+        && !val.as_ref().is_empty()
+    {
+        return false;
     }
 
-    if let Some(val) = get_env("TERM") {
-        if val.as_ref() == OsStr::new("dumb") {
-            return false;
-        }
+    if let Some(val) = get_env("TERM")
+        && val.as_ref() == OsStr::new("dumb")
+    {
+        return false;
     }
 
     let forced = get_env("CLICOLOR_FORCE")

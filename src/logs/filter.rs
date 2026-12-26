@@ -26,10 +26,10 @@ pub(super) struct Filter {
 
 impl Filter {
     pub(super) fn matches(&self, record: &Record) -> bool {
-        if let Some(minimum) = self.level {
-            if record.level.is_none_or(|level| return level < minimum) {
-                return false;
-            }
+        if let Some(minimum) = self.level
+            && record.level.is_none_or(|level| return level < minimum)
+        {
+            return false;
         }
 
         return self.matches_component(record.component.as_deref())

@@ -408,16 +408,16 @@ impl<F: Fn() -> Command> Contract<F> {
         if takes_short_h || report.has(label, Rule::ShortHelp) {
             return;
         }
-        if let Probe::Exit(output) = self.probe(node, &["-h"]) {
-            if output.exit_code == EXIT_OK {
-                report.add(
+        if let Probe::Exit(output) = self.probe(node, &["-h"])
+            && output.exit_code == EXIT_OK
+        {
+            report.add(
                     label,
                     Rule::ShortHelp,
                     format!(
                         "'{label} -h' prints help; remove the 'h' short flag or alias from the help argument"
                     ),
                 );
-            }
         }
     }
 
@@ -851,26 +851,26 @@ fn check_flags(node: &Node<'_>, report: &mut Report) {
             );
         }
 
-        if let Some(short) = arg.get_short() {
-            if !short.is_ascii_alphabetic() {
-                report.add(
-                    label,
-                    Rule::ShortFlagLetter,
-                    format!("short flag '-{short}' is not an ASCII letter; use a letter or none"),
-                );
-            }
+        if let Some(short) = arg.get_short()
+            && !short.is_ascii_alphabetic()
+        {
+            report.add(
+                label,
+                Rule::ShortFlagLetter,
+                format!("short flag '-{short}' is not an ASCII letter; use a letter or none"),
+            );
         }
     }
 
     for (long, arg) in node.visible_options() {
-        if let Some(short) = arg.get_short() {
-            if long.starts_with("no-") || matches!(long, "json" | "format" | "yaml" | "csv") {
-                report.add(
-                    label,
-                    Rule::LongOnlyFlag,
-                    format!("'--{long}' must be long-only; remove its short flag '-{short}'"),
-                );
-            }
+        if let Some(short) = arg.get_short()
+            && (long.starts_with("no-") || matches!(long, "json" | "format" | "yaml" | "csv"))
+        {
+            report.add(
+                label,
+                Rule::LongOnlyFlag,
+                format!("'--{long}' must be long-only; remove its short flag '-{short}'"),
+            );
         }
         if matches!(
             long,
@@ -892,16 +892,16 @@ fn check_flags(node: &Node<'_>, report: &mut Report) {
 
         let names = iter::once(long).chain(arg.get_all_aliases().unwrap_or_default());
         let secret = names.into_iter().find(|name| return is_secret_name(name));
-        if let Some(secret) = secret {
-            if arg.get_action().takes_values() {
-                report.add(
+        if let Some(secret) = secret
+            && arg.get_action().takes_values()
+        {
+            report.add(
                     label,
                     Rule::SecretFlag,
                     format!(
                         "'--{secret}' takes a secret on the command line; read it from stdin, a file or an environment variable"
                     ),
                 );
-            }
         }
     }
 

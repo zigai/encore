@@ -612,10 +612,11 @@ where
             return Some(flags.origin(at));
         }
         let env = sources::environment(&self.variables(), self.prefix(), self.own_names(), schema);
-        if let Ok(env) = env {
-            if reaches(&env.data) {
-                return Some(env.origin(at));
-            }
+
+        if let Ok(env) = env
+            && reaches(&env.data)
+        {
+            return Some(env.origin(at));
         }
 
         let project = self

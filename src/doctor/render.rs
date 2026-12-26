@@ -395,10 +395,10 @@ fn short_check_name(check: &Check) -> &str {
         return label;
     }
     let group_prefix = format!("{}.", check.group.to_ascii_lowercase());
-    if let Some(rest) = check.id.strip_prefix(&group_prefix) {
-        if !rest.is_empty() {
-            return rest;
-        }
+    if let Some(rest) = check.id.strip_prefix(&group_prefix)
+        && !rest.is_empty()
+    {
+        return rest;
     }
     return check.id.as_str();
 }

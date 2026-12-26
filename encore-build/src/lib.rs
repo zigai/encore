@@ -109,19 +109,20 @@ where
                 return value.into_string().ok();
             })
             .filter(|value| return !value.is_empty() && is_single_line(value));
-        if let Some(value) = override_value.or(detected_value) {
-            if is_single_line(&value) {
-                lines.push(format!("cargo::rustc-env={name}={value}"));
-            }
+        if let Some(value) = override_value.or(detected_value)
+            && is_single_line(&value)
+        {
+            lines.push(format!("cargo::rustc-env={name}={value}"));
         }
     }
 
     // Cargo reruns the script on every build while a listed path is missing.
     for path in watched {
-        if let Some(text) = path.to_str() {
-            if is_single_line(text) && path.exists() {
-                lines.push(format!("cargo::rerun-if-changed={text}"));
-            }
+        if let Some(text) = path.to_str()
+            && is_single_line(text)
+            && path.exists()
+        {
+            lines.push(format!("cargo::rerun-if-changed={text}"));
         }
     }
 
@@ -196,10 +197,10 @@ fn watched_paths(manifest_dir: &Path, scope: Scope) -> Vec<PathBuf> {
 
     if let Some(files) = git(manifest_dir, &["ls-files", "-z", "--", scope.pathspec()]) {
         for file in files.split(|byte| return *byte == 0) {
-            if let Ok(file) = str::from_utf8(file) {
-                if !file.is_empty() {
-                    paths.push(manifest_dir.join(file));
-                }
+            if let Ok(file) = str::from_utf8(file)
+                && !file.is_empty()
+            {
+                paths.push(manifest_dir.join(file));
             }
         }
     }

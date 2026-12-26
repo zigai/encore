@@ -139,10 +139,10 @@ impl Home {
 fn wait_for_file(path: &Path) -> String {
     let started = Instant::now();
     loop {
-        if let Ok(text) = fs::read_to_string(path) {
-            if text.ends_with('\n') {
-                return text.trim().to_owned();
-            }
+        if let Ok(text) = fs::read_to_string(path)
+            && text.ends_with('\n')
+        {
+            return text.trim().to_owned();
         }
         assert!(started.elapsed() < Duration::from_secs(10), "no {path:?}");
         thread::sleep(Duration::from_millis(5));

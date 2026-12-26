@@ -43,6 +43,7 @@ impl Splitter {
             return None;
         }
         *input = tail.get(1..).unwrap_or_default();
+
         return self
             .finish()
             .or_else(|| return Some(Line::Text(Vec::new())));
@@ -137,6 +138,7 @@ impl LineReader {
             let count = self.file.read(&mut chunk)?;
             chunk.truncate(count);
             self.position = 0;
+
             // A truncation between the check and the read would give foreign bytes.
             if !self.is_intact()? {
                 return Ok(Next::Replaced);

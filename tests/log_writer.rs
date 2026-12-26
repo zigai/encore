@@ -156,6 +156,7 @@ mod reentrant {
         if let Some(writer) = WRITER.get() {
             record(&mut writer.clone(), "from the handler");
         }
+
         HANDLED.store(true, Ordering::SeqCst);
     }
 
@@ -215,6 +216,7 @@ mod reentrant {
         });
 
         drop(held);
+
         thread.join().expect("writer thread");
         assert_eq!(read("app.jsonl".as_ref()), "first\nsecond\n");
     }
@@ -236,6 +238,7 @@ fn finish(mut child: Reaped) -> (String, String) {
     let stdout = io::read_to_string(child.0.stdout.take().expect("stdout")).expect("stdout");
     let stderr = io::read_to_string(child.0.stderr.take().expect("stderr")).expect("stderr");
     assert!(status.success(), "{status}: {stdout}{stderr}");
+
     return (stdout, stderr);
 }
 
@@ -265,11 +268,13 @@ fn records_from_threads_and_processes_survive_rotation_whole() {
     }
 
     let mut found = Vec::new();
+
     for name in names(directory.path()) {
         let content = read(&directory.path().join(&name));
         assert!(content.len() <= 400, "{name} has {} bytes", content.len());
         found.extend(content.lines().map(str::to_owned));
     }
+
     found.sort();
 
     let mut expected = Vec::new();
@@ -311,15 +316,18 @@ fn clearing_or_replacing_the_file_leaves_no_hole_and_no_lost_record() {
         .expect("open")
         .set_len(0)
         .expect("truncate");
+
     record(&mut writer, "after clear");
     assert_eq!(read(&path), "after clear\n");
 
     fs::rename(&path, &moved).expect("rename");
+
     record(&mut writer, "after rename");
     assert_eq!(read(&path), "after rename\n");
     assert_eq!(read(&moved), "after clear\n");
 
     fs::remove_file(&path).expect("remove");
+
     record(&mut writer, "after removal");
     assert_eq!(read(&path), "after removal\n");
 }
@@ -334,6 +342,7 @@ fn only_the_newest_backups_up_to_the_limit_are_kept() {
     for text in ["1", "2", "3", "4", "5"] {
         record(&mut writer, text);
     }
+
     assert_eq!(read(&path), "5\n");
     assert_eq!(read(&backup(1)), "4\n");
     assert_eq!(read(&backup(2)), "3\n");
@@ -372,6 +381,7 @@ fn new_files_are_private_and_existing_modes_stay() {
     }
 
     fs::set_permissions(state.join("app"), fs::Permissions::from_mode(0o750)).expect("chmod");
+
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
     let mut unlimited = LogWriter::new(&path);
     record(&mut unlimited, "3");
@@ -401,7 +411,6 @@ fn unwritable_log_warns_once_on_stderr_and_not_at_all_when_silent() {
 #[test]
 fn a_write_cut_short_leaves_no_partial_line() {
     let directory = tempfile::tempdir().expect("tempdir");
-
     let (_, stderr) = run_scenario(directory.path(), "file-too-large");
 
     assert_eq!(read(&directory.path().join("app.jsonl")), "first\nok\n");
@@ -431,6 +440,7 @@ fn links_and_special_files_in_place_of_the_log_are_not_written() {
             writer.set_silent(true);
             record(&mut writer, "record");
         }
+
         done.send(()).expect("send");
     });
     finished.recv_timeout(LIMIT).expect("a write blocked");
@@ -438,6 +448,7 @@ fn links_and_special_files_in_place_of_the_log_are_not_written() {
     assert_eq!(read(&path.join("secret")), "untouched");
     assert!(!path.join("absent").exists());
     assert!(!path.join("locked").exists());
+
     for link in ["linked", "dangling"] {
         let metadata = fs::symlink_metadata(path.join(link)).expect("stat");
         assert!(metadata.is_symlink(), "{link}");

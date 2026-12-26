@@ -322,10 +322,11 @@ fn placeholder(arg: &Arg) -> String {
                 return format!("<{name}>");
             })
             .collect::<Vec<_>>();
-        if let [only] = text.as_slice() {
-            if min == max && max > 1 {
-                text = vec![only.clone(); max];
-            }
+        if let [only] = text.as_slice()
+            && min == max
+            && max > 1
+        {
+            text = vec![only.clone(); max];
         }
         let mut text = text.join(" ");
 

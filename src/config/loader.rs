@@ -527,10 +527,10 @@ where
                 .ancestors()
                 .map(|dir| return dir.join(name))
                 .find(|path| return path.exists());
-            if let Some(path) = found {
-                if files.iter().all(|other| return other.path != path) {
-                    files.push(file(Layer::Project, path));
-                }
+            if let Some(path) = found
+                && files.iter().all(|other| return other.path != path)
+            {
+                files.push(file(Layer::Project, path));
             }
         }
 
@@ -889,10 +889,10 @@ where
             problem.origin = Some(merged.origin(at));
         }
 
-        if error.failure == Failure::UnknownField {
-            if let Some(suggestion) = suggest(&self.keys_of(&merged.schema), at) {
-                problem.message = format!("unknown key (did you mean `{suggestion}`?)");
-            }
+        if error.failure == Failure::UnknownField
+            && let Some(suggestion) = suggest(&self.keys_of(&merged.schema), at)
+        {
+            problem.message = format!("unknown key (did you mean `{suggestion}`?)");
         }
 
         return problem;
@@ -939,25 +939,24 @@ where
             .iter()
             .any(|pattern| return path::covers(pattern, at));
         if let (false, Node::Table(_) | Node::Map(_), Json::Object(entries)) = (secret, node, value)
+            && (!entries.is_empty() || at.is_empty())
         {
-            if !entries.is_empty() || at.is_empty() {
-                let declared: Vec<&String> = match node {
-                    Node::Table(fields) => fields.iter().map(|(name, _)| return name).collect(),
-                    _ => Vec::new(),
-                };
-                let others = entries
-                    .keys()
-                    .filter(|name| return !declared.contains(name));
-                for name in declared.iter().copied().chain(others) {
-                    let segment = Segment::Key(name.clone());
-                    let node = node.child(&segment).unwrap_or(&Node::Open);
-                    // A declared field that was not serialized is unset.
-                    let value = entries.get(name).unwrap_or(&Json::Null);
-                    self.settings_of(merged, node, value, &path::child(at, segment), out);
-                }
-
-                return;
+            let declared: Vec<&String> = match node {
+                Node::Table(fields) => fields.iter().map(|(name, _)| return name).collect(),
+                _ => Vec::new(),
+            };
+            let others = entries
+                .keys()
+                .filter(|name| return !declared.contains(name));
+            for name in declared.iter().copied().chain(others) {
+                let segment = Segment::Key(name.clone());
+                let node = node.child(&segment).unwrap_or(&Node::Open);
+                // A declared field that was not serialized is unset.
+                let value = entries.get(name).unwrap_or(&Json::Null);
+                self.settings_of(merged, node, value, &path::child(at, segment), out);
             }
+
+            return;
         }
 
         let mut value = value.clone();

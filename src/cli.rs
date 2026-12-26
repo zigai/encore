@@ -912,13 +912,15 @@ impl<'cmd> Scanner<'cmd> {
     fn step(&mut self, token: &OsStr, next: Option<&OsStr>) -> ControlFlow<()> {
         let may_be_subcommand = matches!(self.expecting, Expecting::Nothing)
             || self.current.is_subcommand_precedence_over_arg_set();
-        if self.help.is_none() && self.descending && may_be_subcommand {
-            if let Some(sub) = token.to_str().and_then(|name| {
+        if self.help.is_none()
+            && self.descending
+            && may_be_subcommand
+            && let Some(sub) = token.to_str().and_then(|name| {
                 return self.matching_subcommand(name);
-            }) {
-                self.enter(sub);
-                return ControlFlow::Continue(());
-            }
+            })
+        {
+            self.enter(sub);
+            return ControlFlow::Continue(());
         }
 
         let text = token.to_string_lossy();
@@ -934,11 +936,12 @@ impl<'cmd> Scanner<'cmd> {
             if !takes_hyphen && self.long_flag(body) {
                 return ControlFlow::Continue(());
             }
-        } else if let Some(body) = text.strip_prefix('-') {
-            if !body.is_empty() && !self.is_hyphen_value(body) {
-                self.short_flags(body);
-                return ControlFlow::Continue(());
-            }
+        } else if let Some(body) = text.strip_prefix('-')
+            && !body.is_empty()
+            && !self.is_hyphen_value(body)
+        {
+            self.short_flags(body);
+            return ControlFlow::Continue(());
         }
 
         return self.value(token, next);
