@@ -139,10 +139,19 @@ impl LogWriter {
     }
 
     fn append(&self, record: &[u8]) {
+        struct AppendingGuard;
+
+        impl Drop for AppendingGuard {
+            fn drop(&mut self) {
+                APPENDING.set(false);
+            }
+        }
+
         // The mutex and the file lock are not reentrant.
         if record.is_empty() || APPENDING.replace(true) {
             return;
         }
+        let _guard = AppendingGuard;
 
         let mut last_report = self
             .shared
@@ -161,9 +170,6 @@ impl LogWriter {
                 ));
             }
         }
-        drop(last_report);
-
-        APPENDING.set(false);
     }
 
     fn write_record(&self, record: &[u8]) -> io::Result<()> {
@@ -183,6 +189,7 @@ impl LogWriter {
 
         if length > 0 && length.saturating_add(size) > self.max_bytes {
             drop(file);
+
             // A failed rotation is reported, but the record is still written.
             rotation = self.rotate();
             file = open_log(&self.path)?;
@@ -204,6 +211,7 @@ impl LogWriter {
     fn rotate(&self) -> io::Result<()> {
         // Left over from a writer with a higher limit.
         let mut last = self.max_backups;
+
         while let Some(excess) = last.checked_add(1) {
             if fs::remove_file(self.backup(excess)).is_err() {
                 break;
@@ -312,6 +320,7 @@ fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     }
 
     let file = options.open(path)?;
+
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
