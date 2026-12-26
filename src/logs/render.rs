@@ -7,8 +7,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::record::{Origin, Record};
-use crate::doctor::escape_json;
-use crate::term::escape_controls;
+use crate::term::{escape_controls, escape_json};
 use crate::width::visible_width;
 
 const RESET: &str = "\x1b[0m";
@@ -103,7 +102,7 @@ impl Renderer {
                 _ => record.raw.clone(),
             }
         } else {
-            escape_json(&serde_json::to_string(&Normalized {
+            escape_json(serde_json::to_string(&Normalized {
                 time: record.time.map(|time| return time.to_string()),
                 level: record.level.map(|level| return level.name()),
                 component: record.component.as_deref(),
@@ -271,7 +270,7 @@ impl Renderer {
 fn with_component(object: &str, name: &str) -> serde_json::Result<String> {
     let members = object.strip_prefix('{').unwrap_or(object).trim_start();
     let comma = if members.starts_with('}') { "" } else { "," };
-    let name = escape_json(&serde_json::to_string(name)?);
+    let name = escape_json(serde_json::to_string(name)?);
     return Ok(format!("{{\"component\":{name}{comma}{members}"));
 }
 

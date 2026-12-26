@@ -444,20 +444,6 @@ fn wrap_with_indent(text: &str, hang_col: usize, max_width: usize) -> String {
     return result;
 }
 
-// Serde leaves DEL, C1 and bidirectional controls raw, and only inside strings.
-pub(crate) fn escape_json(json: &str) -> String {
-    let mut escaped = String::with_capacity(json.len() + 1);
-    for ch in json.chars() {
-        if ch != '\n' && term::needs_escape(ch) {
-            let _ = write!(escaped, "\\u{:04x}", u32::from(ch));
-        } else {
-            escaped.push(ch);
-        }
-    }
-
-    return escaped;
-}
-
 /// Abbreviates occurrences of `home` directory prefixes inside `text` to `~`.
 #[must_use]
 pub fn abbreviate_home(text: &str, home: Option<&Path>) -> String {
@@ -594,7 +580,7 @@ pub fn render_json(report: &Report, opts: &RenderOptions) -> Result<String, Json
     };
 
     let json = serde_json::to_string_pretty(&dto).map_err(JsonEncodeError::new)?;
-    let mut rendered = escape_json(&json);
+    let mut rendered = term::escape_json(json);
     rendered.push('\n');
     return Ok(rendered);
 }

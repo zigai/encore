@@ -133,20 +133,20 @@ const fn is_bidi_control(ch: char) -> bool {
     );
 }
 
-// Serialized JSON has these characters only inside strings, where `\uXXXX` decodes to
-// the same value.
+// Serde leaves DEL, C1 and bidirectional controls raw, and only inside strings, where
+// `\uXXXX` decodes to the same value.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "writing to a String cannot fail"
 )]
-pub(crate) fn escape_bidi(json: String) -> String {
-    if !json.chars().any(is_bidi_control) {
+pub(crate) fn escape_json(json: String) -> String {
+    if !json.chars().any(|ch| return ch != '\n' && needs_escape(ch)) {
         return json;
     }
 
     let mut escaped = String::with_capacity(json.len());
     for ch in json.chars() {
-        if is_bidi_control(ch) {
+        if ch != '\n' && needs_escape(ch) {
             let _ = write!(escaped, "\\u{:04x}", u32::from(ch));
         } else {
             escaped.push(ch);

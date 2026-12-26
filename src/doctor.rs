@@ -23,8 +23,6 @@ pub use checks::{
 #[cfg(feature = "testing")]
 pub(crate) use command::is_own_arg;
 pub use command::{DoctorArgs, Options};
-#[cfg(feature = "logs")]
-pub(crate) use render::escape_json;
 pub use render::{RenderOptions, abbreviate_home, render_json, render_text};
 pub use report::{
     BuildInfo, Check, CheckStatus, ConfigPath, ConfigStatus, DirPath, Env, EnvSecrets, Fix,

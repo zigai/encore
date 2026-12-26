@@ -17,7 +17,7 @@ use thiserror::Error;
 #[cfg(feature = "completion")]
 use crate::completion::{self, Completion, Shell};
 use crate::help;
-use crate::term::{color_enabled, escape_bidi, escape_controls};
+use crate::term::{color_enabled, escape_controls, escape_json};
 use crate::version::VersionInfo;
 
 /// Clean success exit code.
@@ -1746,7 +1746,7 @@ fn json_version_output(scan: &CommandScan<'_>, version: Option<&VersionInfo>) ->
 
     return match serde_json::to_string_pretty(&info) {
         Ok(rendered) => {
-            let mut stdout = escape_bidi(rendered);
+            let mut stdout = escape_json(rendered);
             stdout.push('\n');
             ExitOutput {
                 stdout,
@@ -1843,7 +1843,7 @@ impl JsonError {
     /// Returns [`JsonEncodeError`] if JSON serialization fails.
     pub fn to_json_pretty(&self) -> Result<String, JsonEncodeError> {
         return serde_json::to_string_pretty(self)
-            .map(escape_bidi)
+            .map(escape_json)
             .map_err(JsonEncodeError::new);
     }
 
@@ -1865,8 +1865,8 @@ impl JsonError {
 
 /// Writes `value` as 2-space indented JSON followed by a newline, safely ignoring `BrokenPipe`.
 ///
-/// Bidirectional formatting characters are written as `\uXXXX`, so the text cannot
-/// reorder what a terminal shows.
+/// Control and bidirectional formatting characters are written as `\uXXXX`, so the text
+/// cannot act on or reorder what a terminal shows.
 ///
 /// # Errors
 ///
@@ -1876,7 +1876,7 @@ pub fn write_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Resu
     let rendered = serde_json::to_string_pretty(value).map_err(|err| {
         return io::Error::new(io::ErrorKind::InvalidData, err);
     })?;
-    let mut rendered = escape_bidi(rendered);
+    let mut rendered = escape_json(rendered);
     rendered.push('\n');
     let _ = write_broken_pipe_safe(writer, rendered.as_bytes())?;
     return Ok(());
@@ -1895,7 +1895,7 @@ pub fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io:
     let rendered = serde_json::to_string(value).map_err(|err| {
         return io::Error::new(io::ErrorKind::InvalidData, err);
     })?;
-    let mut rendered = escape_bidi(rendered);
+    let mut rendered = escape_json(rendered);
     rendered.push('\n');
     return write_broken_pipe_safe(writer, rendered.as_bytes());
 }

@@ -1136,7 +1136,8 @@ fn rejected_command_line_values_are_still_shown() {
 
 #[test]
 fn json_output_escapes_bidirectional_controls_without_changing_the_value() {
-    let hostile = "a\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}z é \\u202e";
+    let hostile =
+        "a\x7f\u{009b}2J\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}z é \\u202e";
     let value = BTreeMap::from([(hostile.to_owned(), vec![hostile.to_owned()])]);
 
     let mut pretty = Vec::new();
@@ -1155,20 +1156,26 @@ fn json_output_escapes_bidirectional_controls_without_changing_the_value() {
         envelope,
     ] {
         assert!(
-            !rendered.chars().any(|ch| return matches!(
-                ch,
-                '\u{061c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )),
+            !rendered
+                .chars()
+                .any(|ch| return ch != '\n' && ch.is_control()
+                    || matches!(
+                        ch,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )),
             "{rendered}"
         );
         let decoded: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
         let text = decoded.to_string();
         assert!(
-            text.contains('\u{202e}') && text.contains("é \\\\u202e"),
+            text.contains('\u{202e}')
+                && text.contains('\u{009b}')
+                && text.contains('\x7f')
+                && text.contains("é \\\\u202e"),
             "{text}"
         );
     }
