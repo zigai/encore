@@ -1,7 +1,7 @@
 # encore
 
 [![release](https://img.shields.io/badge/release-v0.4.2-blue?logo=github&labelColor=30363d)](https://github.com/zigai/encore/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-1.85.0+-blue?logo=rust&logoColor=white&labelColor=30363d)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.97+-blue?logo=rust&logoColor=white&labelColor=30363d)](Cargo.toml)
 
 A Rust companion library for Clap CLIs.
 
@@ -15,7 +15,7 @@ A Rust companion library for Clap CLIs.
 cargo add encore --git https://github.com/zigai/encore
 ```
 
-Requires Rust 1.85.0 or newer. Enable optional modules with Cargo features (`completion`, `config`, `logs`, `log-writer`, `progress`, `testing`).
+Requires Rust 1.97 or newer. Enable optional modules with Cargo features (`completion`, `config`, `logs`, `log-writer`, `progress`, `testing`).
 
 ### Build metadata
 

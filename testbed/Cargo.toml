@@ -2,7 +2,7 @@
 name = "testbed"
 version = "0.4.2"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.97"
 description = "A small CLI built on encore that the integration tests run for real."
 publish = false
 
