@@ -412,12 +412,12 @@ impl<F: Fn() -> Command> Contract<F> {
             && output.exit_code == EXIT_OK
         {
             report.add(
-                    label,
-                    Rule::ShortHelp,
-                    format!(
-                        "'{label} -h' prints help; remove the 'h' short flag or alias from the help argument"
-                    ),
-                );
+                label,
+                Rule::ShortHelp,
+                format!(
+                    "'{label} -h' prints help; remove the 'h' short flag or alias from the help argument"
+                ),
+            );
         }
     }
 
@@ -896,12 +896,12 @@ fn check_flags(node: &Node<'_>, report: &mut Report) {
             && arg.get_action().takes_values()
         {
             report.add(
-                    label,
-                    Rule::SecretFlag,
-                    format!(
-                        "'--{secret}' takes a secret on the command line; read it from stdin, a file or an environment variable"
-                    ),
-                );
+                label,
+                Rule::SecretFlag,
+                format!(
+                    "'--{secret}' takes a secret on the command line; read it from stdin, a file or an environment variable"
+                ),
+            );
         }
     }
 
