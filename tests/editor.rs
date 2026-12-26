@@ -141,6 +141,21 @@ fn blank_variables_fall_back_to_vi() {
 }
 
 #[test]
+fn empty_quoted_visual_falls_through_to_editor() {
+    let editing = Editing::new("editor.sh");
+    for blank in ["''", "\"\"", "'' --wait"] {
+        let mut command = editing.command("edit", "printf 'from editor' > \"$file\"");
+        command.env("VISUAL", blank).env("EDITOR", &editing.script);
+
+        assert_eq!(
+            editing.run_on_terminal(command),
+            "ok \"from editor\"",
+            "{blank}"
+        );
+    }
+}
+
+#[test]
 fn failed_editor_is_not_an_edit() {
     let editing = Editing::new("editor");
 
