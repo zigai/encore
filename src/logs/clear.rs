@@ -40,11 +40,16 @@ pub(super) fn clear(files: &[&LogFile], dry_run: bool) -> Result<Vec<PathBuf>, E
         for (_, backup) in
             backups(path).map_err(|err| return failed("list backups of", path, err))?
         {
-            if dry_run
-                || directory
+            let present = if dry_run {
+                directory
+                    .check_regular(&backup)
+                    .map_err(|err| return failed("clear", &backup, err))?
+            } else {
+                directory
                     .remove(&backup)
                     .map_err(|err| return failed("remove", &backup, err))?
-            {
+            };
+            if present {
                 cleared.push(backup);
             }
         }

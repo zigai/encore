@@ -105,6 +105,22 @@ fn clear_refuses_links_and_special_files() {
         let shown = clear_in_time(source(&path.join(name)));
         assert_eq!(shown.failure().0, 1, "{name}");
         assert_eq!(shown.out, "", "{name}");
+
+        let layout = layout();
+        let matches = layout
+            .command()
+            .try_get_matches_from(["logs", "clear"])
+            .expect("clear matches");
+        let mut input = io::empty();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut console = Console::new(&mut input, &mut out, &mut err);
+        let result = layout
+            .request(&matches)
+            .expect("request")
+            .dry_run(true)
+            .run(&source(&path.join(name)), &mut console);
+        assert!(result.is_err(), "dry run accepted {name}");
+        assert!(out.is_empty(), "{name}");
     }
 
     assert_eq!(read(&path.join("target")), "target");

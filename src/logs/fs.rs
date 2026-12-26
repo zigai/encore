@@ -189,8 +189,8 @@ mod unix {
             return regular(file, &metadata);
         }
 
-        // Removes a regular file; `false` when there is none.
-        pub(in crate::logs) fn remove(&self, path: &Path) -> io::Result<bool> {
+        // Checks that `path` is a regular non-symlink file; `false` when absent.
+        pub(in crate::logs) fn check_regular(&self, path: &Path) -> io::Result<bool> {
             let name = name_of(path)?;
             let mut status = MaybeUninit::<libc::stat>::uninit();
 
@@ -215,6 +215,15 @@ mod unix {
             if kind != libc::S_IFREG {
                 return Err(not_regular());
             }
+            return Ok(true);
+        }
+
+        // Removes a regular file; `false` when there is none.
+        pub(in crate::logs) fn remove(&self, path: &Path) -> io::Result<bool> {
+            if !self.check_regular(path)? {
+                return Ok(false);
+            }
+            let name = name_of(path)?;
 
             // SAFETY: the descriptor is open and `name` is terminated.
             let rc = unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) };
@@ -287,7 +296,7 @@ mod windows {
             return regular(file, &metadata);
         }
 
-        pub(in crate::logs) fn remove(&self, path: &Path) -> io::Result<bool> {
+        pub(in crate::logs) fn check_regular(&self, path: &Path) -> io::Result<bool> {
             let metadata = match fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -298,6 +307,13 @@ mod windows {
             }
             if !metadata.is_file() {
                 return Err(not_regular());
+            }
+            return Ok(true);
+        }
+
+        pub(in crate::logs) fn remove(&self, path: &Path) -> io::Result<bool> {
+            if !self.check_regular(path)? {
+                return Ok(false);
             }
             fs::remove_file(path)?;
             return Ok(true);
