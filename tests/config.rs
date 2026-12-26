@@ -942,3 +942,60 @@ fn unset_removes_empty_nested_inline_tables() {
         ""
     );
 }
+
+#[test]
+fn unset_keeps_inline_table_array_elements_while_cleaning_nested_tables() {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Inner {
+        url: String,
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Entry {
+        url: String,
+        nested: Inner,
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Listed {
+        items: Vec<Entry>,
+    }
+
+    let unset = |initial: &str, key: &str| {
+        let sandbox = Sandbox::new();
+        sandbox.user(initial);
+        let loader = sandbox.loader_of::<Listed>(&[]);
+        let matches = loader
+            .command()
+            .try_get_matches_from(["config", "unset", key])
+            .expect("matches");
+        let args = CommandArgs::from_arg_matches(&matches).expect("args");
+
+        let code = App::command(Command::new("demo").about("demo")).run_from(
+            ["demo"],
+            |_, context| -> Result<(), Failure> {
+                return loader.run(&args, context);
+            },
+        );
+        assert_eq!(code, 0, "{key}");
+
+        let loaded = loader.load().expect("load");
+        let raw = fs::read_to_string(sandbox.path("home/.config/app/config.toml")).expect("read");
+        return (loaded.into_value(), raw);
+    };
+    let (listed, raw) = unset("items = [{ url = \"https://a\" }]\n", "items.0.url");
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].url, "");
+    assert_eq!(raw, "items = [{}]\n");
+
+    let (listed, raw) = unset(
+        "items = [{ nested = { url = \"https://a\" } }]\n",
+        "items.0.nested.url",
+    );
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].nested.url, "");
+    assert_eq!(raw, "items = [{}]\n");
+}

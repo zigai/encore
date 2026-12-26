@@ -346,7 +346,7 @@ fn empty_inline(value: &Value, at: &[Segment]) -> Empty {
     };
     let next = match (value, segment) {
         (Value::InlineTable(table), Segment::Key(name)) => table.get(name),
-        (Value::Array(array), Segment::Index(index)) => array.get(*index),
+        (Value::Array(array), Segment::Index(index)) if !rest.is_empty() => array.get(*index),
         _ => return Empty::No,
     };
     let Some(next) = next else {
