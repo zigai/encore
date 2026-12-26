@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::files;
@@ -114,24 +114,8 @@ pub(super) fn save(file: &Path, text: &str, private: bool) -> io::Result<()> {
         return files::atomic_write(file, text);
     }
 
-    fs::create_dir_all(directory(file))?;
-
-    if !private {
-        return files::atomic_write(file, text);
-    }
-
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    // The replacement keeps the mode of this placeholder.
-    drop(options.open(file)?);
-
-    return files::atomic_write(file, text).inspect_err(|_| {
-        drop(fs::remove_file(file));
-    });
+    let mode = if private { 0o600 } else { 0o644 };
+    return files::atomic_write_with_mode(file, text.as_bytes(), mode);
 }
 
 #[cfg(unix)]

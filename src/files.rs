@@ -53,7 +53,15 @@ pub fn create_output(path: impl AsRef<Path>) -> io::Result<Box<dyn Write + Send>
 /// The old file is then unchanged, except when only syncing the directory after the
 /// rename failed.
 pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    let target = follow_links(path.as_ref())?;
+    return atomic_write_with_mode(path.as_ref(), contents.as_ref(), 0o644);
+}
+
+pub(crate) fn atomic_write_with_mode(
+    path: &Path,
+    contents: &[u8],
+    new_mode: u32,
+) -> io::Result<()> {
+    let target = follow_links(path)?;
     let existing = match fs::metadata(&target) {
         Ok(metadata) if !metadata.is_file() => {
             return Err(io::Error::new(
@@ -81,12 +89,14 @@ pub fn atomic_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::R
     if existing.is_none() {
         use std::os::unix::fs::PermissionsExt;
 
-        builder.permissions(fs::Permissions::from_mode(0o644));
+        builder.permissions(fs::Permissions::from_mode(new_mode));
     }
+    #[cfg(not(unix))]
+    let _ = new_mode;
 
     // Removed on drop unless the rename succeeds.
     let mut file = builder.tempfile_in(directory)?;
-    file.write_all(contents.as_ref())?;
+    file.write_all(contents)?;
 
     if let Some(permissions) = existing {
         file.as_file().set_permissions(permissions)?;
