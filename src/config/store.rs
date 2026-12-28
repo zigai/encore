@@ -1,9 +1,13 @@
 // Writing a config file: a lock for read-check-write, atomic replacement, permissions,
 // and reading a value from standard input.
 
+#[cfg(not(unix))]
+use std::env;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
+#[cfg(not(unix))]
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::mem;
@@ -49,24 +53,38 @@ pub(super) fn directory(file: &Path) -> &Path {
 
 // Holds an exclusive lock on the folder of `file`, which creates no lock file, until
 // the returned handle is dropped.
+#[cfg(unix)]
 pub(super) fn lock(file: &Path) -> io::Result<File> {
     let folder = File::open(directory(file))?;
-    #[cfg(unix)]
-    {
-        loop {
-            // SAFETY: The descriptor is open for as long as `folder` lives, and `flock`
-            // takes no pointer.
-            if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
+
+    loop {
+        // SAFETY: The descriptor is open for as long as `folder` lives, and `flock`
+        // takes no pointer.
+        if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(folder);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
+}
 
-    return Ok(folder);
+// Windows cannot lock a folder, so a file named after it in the temporary folder is
+// locked until the returned handle is dropped.
+#[cfg(not(unix))]
+pub(super) fn lock(file: &Path) -> io::Result<File> {
+    let mut hasher = DefaultHasher::new();
+    fs::canonicalize(directory(file))?.hash(&mut hasher);
+    let path = env::temp_dir().join(format!("encore-{:016x}.lock", hasher.finish()));
+
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    return Ok(lock);
 }
 
 // A rename would replace a file that its mode or owner protects.
