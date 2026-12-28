@@ -2,12 +2,13 @@
 
 [![release](https://img.shields.io/badge/release-v0.4.2-blue?logo=github&labelColor=30363d)](https://github.com/zigai/encore/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.97+-blue?logo=rust&logoColor=white&labelColor=30363d)](Cargo.toml)
+[![license](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?labelColor=30363d)](#license)
 
 A Rust companion library for Clap CLIs.
 
-- **Entry point and parsing.** Wrap a Clap `Parser` or `Command` in `encore::run::App` for stream-separated parsing, aligned help, text or JSON errors, exit codes, signal handling, and terminal cleanup.
+- **Entry point and parsing.** Wrap a Clap `Parser` or `Command` in `encore::run::App` for aligned help, stream-separated parsing, text or JSON errors, exit codes, signals, and terminal cleanup.
 - **Terminal and system plumbing.** Render thin-rule tables, page long output through `$PAGER`, manage child process groups, resolve XDG paths, edit temporary files, and write files atomically.
-- **Ready-made commands.** Drop in `doctor` diagnostics with `--fix` repairs, layered TOML/env/flag `config`, log viewing and rotation, and shell completion scripts.
+- **Ready-made commands.** Drop in `doctor` diagnostics with `--fix` repairs, layered TOML/env/flag `config`, log viewing and rotation, shell completions, and CLI test checks.
 
 ## Installation
 
@@ -17,19 +18,13 @@ cargo add encore --git https://github.com/zigai/encore
 
 Requires Rust 1.97 or newer. Enable optional modules with Cargo features (`completion`, `config`, `logs`, `log-writer`, `progress`, `testing`).
 
-### Build metadata
-
-To include the Git tag or package version, commit hash, commit date, and dirty state in `--version`, add `encore-build`:
+To populate `--version` with Git tag, commit, date, and dirty state, also add `encore-build`, call `encore_build::emit()` (or `emit_package()` in a multi-package repository) from `build.rs`, and pass `encore::version_info!()` to `App::version`:
 
 ```sh
 cargo add --build encore-build --git https://github.com/zigai/encore
 ```
 
-Call `encore_build::emit()` from `build.rs` (or `encore_build::emit_package()` in a multi-package repository), then pass `encore::version_info!()` to `App::version` or `PrepareOptions::version`.
-
-## Examples
-
-### Run a CLI
+## Quick start
 
 ```rust
 use std::process::ExitCode;
@@ -62,65 +57,34 @@ fn main() -> ExitCode {
 }
 ```
 
-### Render a table and page long output
-
-```rust
-use std::io::{self, IsTerminal};
-
-use encore::pager::{PagerOptions, page_if_needed};
-use encore::table::{Column, Table, TableOptions, stdout_width};
-use encore::term::color_enabled;
-
-let table = Table::new(vec![
-    Column::left("name"),
-    Column::left("region"),
-    Column::right("instances"),
-])
-.row(["api", "us-east-1", "4"])
-.row(["worker", "eu-west-1", "8"])
-.summary(["TOTAL", "", "12"]);
-
-let rendered = table.render_with(
-    TableOptions::new()
-        .max_width(stdout_width())
-        .color(color_enabled(io::stdout().is_terminal())),
-);
-page_if_needed(&rendered, PagerOptions::new())?;
-```
-
-```text
-name    region     instances
-────────────────────────────
-api     us-east-1          4
-worker  eu-west-1          8
-────────────────────────────
-TOTAL                     12
-```
-
 ## Modules
 
-| Module            | Purpose                                                                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `encore::run`     | `App` entry point for parsing, `Failure` text or JSON reports, signals, broken-pipe policy, panics, and terminal cleanup.                         |
-| `encore::cli`     | Command-tree validation, aligned and wrapped help, stream-separated parsing, exit codes, `JsonError`, and broken-pipe-safe JSON/NDJSON writers.   |
-| `encore::version` | `VersionInfo` and `version_info!()` for `--version` output as text or JSON.                                                                       |
-| `encore::doctor`  | `doctor` command with registered checks, `--fix` repairs, built-in probes (binaries, directories, sockets, config files), and reports.            |
-| `encore::table`   | Thin-rule console tables with alignment, summary rows, truncation or wrapping, narrow-terminal fallback, and control-character escaping.          |
-| `encore::pager`   | TTY- and height-aware paging honoring `$PAGER` (`less -FIRX` when unset), Unix foreground process-group handoff, and silent `EPIPE`.              |
-| `encore::term`    | `NO_COLOR`, `NOCOLOR`, `TERM=dumb`, and `CLICOLOR_FORCE` detection, terminal size, `SIGPIPE` reset, `CursorGuard`, escaping, and `[y/N]` prompts. |
-| `encore::xdg`     | XDG config, data, cache, state, and runtime paths with the origin of each path.                                                                   |
-| `encore::files`   | Atomic file replacement and `-` handling for standard input and output.                                                                           |
-| `encore::editor`  | Text editing in `$VISUAL` or `$EDITOR` through a private temporary file.                                                                          |
-| `encore::process` | Child process groups that end with their descendants using grace timeouts and terminal handoff.                                                   |
-| `encore::tty`     | Controlling-terminal (`/dev/tty`) streams for interactive interfaces when stdio is redirected (Unix only).                                        |
+| Module            | Provides                                                             |
+| ----------------- | -------------------------------------------------------------------- |
+| `encore::run`     | `App` runner with error reports, signals, broken pipes, and cleanup  |
+| `encore::cli`     | Help wrapping, stream-separated parsing, exit codes, and JSON output |
+| `encore::version` | `VersionInfo` and `version_info!()` for text or JSON `--version`     |
+| `encore::doctor`  | `doctor` command with checks, `--fix` repairs, and text/JSON reports |
+| `encore::table`   | Thin-rule console tables with wrapping, cards, and control escaping  |
+| `encore::pager`   | Height-aware `$PAGER` paging with Unix job control                   |
+| `encore::term`    | Color policy, terminal size, `CursorGuard`, escaping, and prompts    |
+| `encore::xdg`     | XDG config, data, cache, state, and runtime paths with origins       |
+| `encore::files`   | Atomic file replacement and `-` standard-stream helpers              |
+| `encore::editor`  | Text editing in `$VISUAL` or `$EDITOR` via a private temporary file  |
+| `encore::process` | Child process groups with grace timeouts and terminal handoff        |
+| `encore::tty`     | Controlling-terminal (`/dev/tty`) streams (Unix only)                |
 
 ### Optional features
 
-| Feature      | Module               | Purpose                                                                                                                 |
-| ------------ | -------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `completion` | `encore::completion` | Shell completion scripts for bash, zsh, fish, PowerShell, and Elvish via a `completion` command or `--completion` flag. |
-| `config`     | `encore::config`     | Layered TOML, environment, and flag settings with value origins, redacted secrets, and a `config` command.              |
-| `logs`       | `encore::logs`       | `logs` command that filters, follows, locates, and clears log files or a systemd journal unit.                          |
-| `log-writer` | `encore::log_writer` | Size-rotated JSON Lines log file shared across threads and processes, with panic records.                               |
-| `progress`   | `encore::progress`   | Delayed spinner and status line on standard error.                                                                      |
-| `testing`    | `encore::testing`    | CLI checks for command trees, flags, help output, and error boundaries.                                                 |
+| Feature      | Module               | Provides                                                         |
+| ------------ | -------------------- | ---------------------------------------------------------------- |
+| `completion` | `encore::completion` | Shell completion scripts via `completion` or `--completion`      |
+| `config`     | `encore::config`     | Layered TOML, environment, and flag config with redacted secrets |
+| `logs`       | `encore::logs`       | `logs` command for log files or a systemd journal unit           |
+| `log-writer` | `encore::log_writer` | Shared size-rotated JSON Lines log file with panic records       |
+| `progress`   | `encore::progress`   | Delayed spinner and status line on standard error                |
+| `testing`    | `encore::testing`    | CLI checks for command trees, flags, help, and error boundaries  |
+
+## License
+
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

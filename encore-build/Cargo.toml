@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 description = "Build script support that records a CLI's version, commit, date, and dirty state."
 authors = ["zigai <ziga.ivansek@gmail.com>"]
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/zigai/encore"
 publish = false
 
