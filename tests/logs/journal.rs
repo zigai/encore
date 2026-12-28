@@ -27,7 +27,7 @@ done
 if [ -z "$follow" ]; then
     cp journal history
     [ -f arriving ] && cat arriving >> journal && rm arriving
-    if [ -n "$reverse" ]; then tac history; else cat history; fi
+    if [ -n "$reverse" ]; then sed -n '1!G;h;$p' history; else cat history; fi
     exit 0
 fi
 case $after in

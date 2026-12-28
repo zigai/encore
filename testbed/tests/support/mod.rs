@@ -258,7 +258,8 @@ impl Terminal {
                         }
                         continue;
                     }
-                    let Ok(read) = master.read(&mut buffer) else {
+                    // macOS reports the end of the terminal's session as an empty read.
+                    let Ok(read @ 1..) = master.read(&mut buffer) else {
                         return;
                     };
                     output

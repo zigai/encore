@@ -107,9 +107,7 @@ fn shell(name: &str, args: &[&str]) -> Option<Output> {
         writeln!(io::stderr(), "skipped: {name} is not installed").expect("report the skip");
         return None;
     }
-    let output = Process::new("timeout")
-        .arg("10")
-        .arg(name)
+    let output = Process::new(name)
         .args(bare)
         .args(args)
         .stdin(Stdio::null())

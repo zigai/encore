@@ -935,8 +935,7 @@ fn a_socket_check_removes_no_stale_socket_and_sends_nothing() {
     assert_eq!(checked(tmp.path().join("none.sock")), CheckStatus::Warn);
 
     let (mut peer, _) = listener.accept().expect("the check connected");
-    peer.set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    peer.set_nonblocking(true).expect("nonblocking");
     let mut received = Vec::new();
     peer.read_to_end(&mut received).expect("read to the end");
     assert_eq!(received, b"");

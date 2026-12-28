@@ -11,6 +11,7 @@ mod pty;
 #[allow(dead_code, reason = "each test file uses part of these helpers")]
 mod support;
 
+use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
@@ -34,7 +35,9 @@ struct Home(TempDir);
 
 impl Home {
     fn new() -> Self {
-        return Self(tempfile::tempdir().expect("tempdir"));
+        // The program prints paths below its current directory without symbolic links.
+        let base = env::temp_dir().canonicalize().expect("temporary folder");
+        return Self(tempfile::tempdir_in(base).expect("tempdir"));
     }
 
     fn path(&self, relative: &str) -> PathBuf {
