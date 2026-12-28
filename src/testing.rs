@@ -1074,8 +1074,14 @@ impl HostPaths {
 
     // Prose may well name the temporary directory, so only private paths count.
     fn mentioned(&self, text: &str) -> Option<&Path> {
+        // Windows paths contain a colon and lists separate them with semicolons.
+        let separators = if cfg!(windows) {
+            "\"'`()[]=,;"
+        } else {
+            "\"'`()[]=,:"
+        };
         return text
-            .split(|c: char| return c.is_whitespace() || "\"'`()[]=,:".contains(c))
+            .split(|c: char| return c.is_whitespace() || separators.contains(c))
             .find_map(|word| {
                 return [&self.home_dir, &self.executable]
                     .into_iter()

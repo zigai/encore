@@ -116,7 +116,8 @@ impl Sandbox {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        return self.0.path().join(relative);
+        // Joined one by one, because origins print the separators of the platform.
+        return self.0.path().join(relative.split('/').collect::<PathBuf>());
     }
 
     fn write(&self, relative: &str, text: &str) {
@@ -139,7 +140,8 @@ impl Sandbox {
     where
         T: DeserializeOwned + Serialize + Default,
     {
-        let mut environment = vec![(OsString::from("HOME"), self.path("home").into_os_string())];
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let mut environment = vec![(OsString::from(home), self.path("home").into_os_string())];
         environment.extend(
             variables
                 .iter()

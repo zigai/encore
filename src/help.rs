@@ -8,7 +8,7 @@ use std::io::{self, IsTerminal};
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::MAIN_SEPARATOR;
+use std::path::{MAIN_SEPARATOR, is_separator};
 use std::time::Duration;
 
 use clap::builder::{PossibleValue, StyledStr};
@@ -735,7 +735,8 @@ fn shorten_home(value: &str, home: &str) -> String {
     while let Some((before, after)) = rest.split_once(home) {
         out.push_str(before);
         let starts = out.is_empty() || out.ends_with(['=', ':', ';', ',', ' ']);
-        let ends = after.is_empty() || after.starts_with([MAIN_SEPARATOR, ':', ';', ',', ' ']);
+        let ends =
+            after.is_empty() || after.starts_with(|c| return is_separator(c) || ":;, ".contains(c));
         out.push_str(if starts && ends { "~" } else { home });
         rest = after;
     }

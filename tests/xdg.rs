@@ -11,26 +11,36 @@ use encore_cli::xdg::{AppDir, DirSource, Dirs, DirsError, Platform};
 
 const PLATFORMS: [Platform; 3] = [Platform::Unix, Platform::MacOs, Platform::Windows];
 
+// A path is only absolute on Windows with a drive.
+fn absolute(path: &str) -> String {
+    let drive = if cfg!(windows) && path.starts_with('/') {
+        "C:"
+    } else {
+        ""
+    };
+    return format!("{drive}{path}");
+}
+
 fn dirs(platform: Platform, vars: &[(&str, &str)]) -> Dirs {
     return Dirs::from_env("demo", platform, |key| {
         return vars
             .iter()
             .find(|(name, _)| return *name == key)
-            .map(|(_, value)| return *value);
+            .map(|(_, value)| return absolute(value));
     })
     .unwrap();
 }
 
 fn from_variable(path: &str, variable: &'static str) -> AppDir {
     return AppDir {
-        path: path.into(),
+        path: absolute(path).into(),
         source: DirSource::Env(variable),
     };
 }
 
 fn by_default(path: &str) -> AppDir {
     return AppDir {
-        path: path.into(),
+        path: absolute(path).into(),
         source: DirSource::Default,
     };
 }
@@ -258,10 +268,11 @@ fn app_name_must_be_a_single_path_component() {
     }
 
     for app in [".demo", "..demo", "demo app"] {
-        let resolved = Dirs::from_env(app, Platform::Unix, |_| return Some("/base")).unwrap();
+        let resolved =
+            Dirs::from_env(app, Platform::Unix, |_| return Some(absolute("/base"))).unwrap();
         assert_eq!(
             resolved.config().unwrap().path,
-            Path::new("/base").join(app),
+            Path::new(&absolute("/base")).join(app),
             "{app:?}"
         );
     }

@@ -39,7 +39,7 @@ impl Sandbox {
     }
 
     fn command(&self, program: &str, directory: &Path) -> Command {
-        let real_home = PathBuf::from(env::var_os("HOME").expect("HOME"));
+        let real_home = env::home_dir().expect("home directory");
         let cargo_home = env::var_os("CARGO_HOME")
             .map_or_else(|| return real_home.join(".cargo"), PathBuf::from);
         let rustup_home = env::var_os("RUSTUP_HOME")

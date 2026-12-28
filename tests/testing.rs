@@ -424,7 +424,7 @@ fn reports_each_broken_rule_on_its_command() {
         (
             "home directory in help",
             || {
-                let home = env::var("HOME").unwrap();
+                let home = env::home_dir().unwrap().display().to_string();
                 return app().subcommand(
                     command("run")
                         .arg(value("socket").help(format!("Socket, usually {home}/app.sock"))),
@@ -482,7 +482,7 @@ fn reports_each_broken_rule_on_its_command() {
         (
             "home directory in custom help",
             || {
-                let home = env::var("HOME").unwrap();
+                let home = env::home_dir().unwrap().display().to_string();
                 return app().subcommand(command("run").override_help(format!("See {home}/app")));
             },
             Rule::HostPath,

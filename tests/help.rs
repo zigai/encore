@@ -397,7 +397,10 @@ fn usage_errors_show_one_line_with_what_is_required() {
 
 #[test]
 fn defaults_under_the_home_directory_are_shortened() {
-    let home = env::var("HOME").expect("set by the test runner");
+    let home = env::home_dir()
+        .expect("set by the test runner")
+        .display()
+        .to_string();
     let command = Command::new("app")
         .arg(
             Arg::new("data")
