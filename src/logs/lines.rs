@@ -171,6 +171,14 @@ impl LineReader {
         self.tail.clear();
     }
 
+    pub(super) fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        self.rewind();
+        self.number = None;
+        self.offset = offset;
+        self.sample_boundary()?;
+        return Ok(());
+    }
+
     // Moves past every complete line without reading the history.
     pub(super) fn skip_to_end(&mut self) -> io::Result<()> {
         let length = self.file.seek(SeekFrom::End(0))?;
@@ -202,7 +210,11 @@ impl LineReader {
             }
             None => 0,
         };
+        self.sample_boundary()?;
+        return Ok(());
+    }
 
+    fn sample_boundary(&mut self) -> io::Result<()> {
         let size = usize::try_from(self.offset).unwrap_or(SAMPLE).min(SAMPLE);
         let mut head = vec![0; size];
         self.read_at(0, &mut head)?;

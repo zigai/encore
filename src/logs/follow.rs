@@ -1,7 +1,7 @@
 //! Reading the history of log files and then following them.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -19,6 +19,9 @@ use super::source::{LogFile, Parser};
 
 // Also the longest time before a request to stop is noticed.
 const POLL: Duration = Duration::from_millis(40);
+const TAIL_CHUNK: usize = 64 * 1024;
+// Stops backward scanning on sparse filters so we do not scan the whole file twice.
+const TAIL_SCAN_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Selection {
@@ -238,6 +241,14 @@ fn history<'log>(
         });
     }
 
+    let need_clock = streams.len() > 1;
+
+    if let Some(limit) = selection.lines {
+        for stream in &mut streams {
+            stream.seek_tail(limit, need_clock, selection, output)?;
+        }
+    }
+
     for stream in &mut streams {
         stream.advance(selection, output)?;
     }
@@ -304,7 +315,268 @@ fn history<'log>(
     return Ok(tracked);
 }
 
+struct TailScan {
+    limit: usize,
+    need_clock: bool,
+    matched: usize,
+    target: Option<(usize, u64)>,
+    found_clock: Option<Timestamp>,
+    continuations: Vec<String>,
+}
+
+impl TailScan {
+    fn inspect(
+        &mut self,
+        stream: &Stream<'_>,
+        mut bytes: &[u8],
+        is_unterminated_active: bool,
+        file_index: usize,
+        line_start: u64,
+        selection: Selection,
+        output: &Output<'_>,
+    ) -> bool {
+        if is_unterminated_active && (selection.watch || !is_record(bytes, stream.log, selection)) {
+            return false;
+        }
+        if let Some(stripped) = bytes.strip_suffix(b"\r") {
+            bytes = stripped;
+        }
+
+        let mut record = match selection.parser {
+            Some(Parser(parser)) => {
+                let text = String::from_utf8_lossy(bytes);
+                match parser(stream.log.component.as_deref(), &text) {
+                    Some(ParsedLine::Continuation) => {
+                        if self.target.is_none() {
+                            self.continuations.push(text.into_owned());
+                        }
+                        return false;
+                    }
+                    Some(ParsedLine::Record(parsed)) => {
+                        let mut record = Record::parsed(&text, parsed);
+
+                        if let Some((json_text, object)) = json_object(bytes) {
+                            json_text.clone_into(&mut record.raw);
+                            record.lacks_component = !names_component(&object);
+                            record.origin = Origin::ParsedJson;
+                        }
+                        record
+                    }
+                    None if selection.plain_text => Record::plain(&text),
+                    None => return false,
+                }
+            }
+            None => {
+                let Some(record) = Record::json(bytes).or_else(|| {
+                    return selection
+                        .plain_text
+                        .then(|| return Record::plain(&String::from_utf8_lossy(bytes)));
+                }) else {
+                    return false;
+                };
+                record
+            }
+        };
+
+        if !self.continuations.is_empty() {
+            let mut size = record.raw.len();
+            for line in self.continuations.drain(..).rev() {
+                size = size.saturating_add(line.len());
+                if size <= MAX_RECORD {
+                    record.continuation.push(line);
+                }
+            }
+        }
+
+        if self.target.is_some() {
+            if record.time.is_some() {
+                self.found_clock = record.time;
+                return true;
+            }
+            return false;
+        }
+        if record.component.is_none() {
+            record.component.clone_from(&stream.log.component);
+        }
+        if output.filter.matches(&record) {
+            self.matched += 1;
+            if self.matched == self.limit {
+                self.target = Some((file_index, line_start));
+                if !self.need_clock || record.time.is_some() {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
 impl Stream<'_> {
+    // Positions this stream at the earliest byte needed for the last `limit` matches
+    // (and resolves the preceding timestamp when merging multiple streams).
+    fn seek_tail(
+        &mut self,
+        limit: usize,
+        need_clock: bool,
+        selection: Selection,
+        output: &Output<'_>,
+    ) -> Result<(), Error> {
+        let mut scan = TailScan {
+            limit,
+            need_clock,
+            matched: 0,
+            target: None,
+            found_clock: None,
+            continuations: Vec::new(),
+        };
+        let mut scanned: u64 = 0;
+        let mut chunk = Vec::new();
+        let mut carry = Vec::new();
+        let mut combined = Vec::new();
+        let file_count = self.files.len();
+
+        for index in (0..file_count).rev() {
+            let is_active = self.active && index + 1 == file_count;
+            let Some(file_meta) = self.files.get(index).map(|opened| {
+                return opened
+                    .reader
+                    .file()
+                    .metadata()
+                    .map(|metadata| return (metadata.len(), opened.path.clone()))
+                    .map_err(|err| return read_error(&opened.path, err));
+            }) else {
+                continue;
+            };
+            let (length, path) = file_meta?;
+            let mut end = length;
+            let mut saw_line = false;
+            let mut carry_oversized = false;
+
+            carry.clear();
+
+            while end > 0 {
+                let start = end.saturating_sub(TAIL_CHUNK as u64);
+                let size = usize::try_from(end - start).unwrap_or(TAIL_CHUNK);
+                scanned = scanned.saturating_add(size as u64);
+                if scanned > TAIL_SCAN_LIMIT {
+                    return Ok(());
+                }
+
+                chunk.resize(size, 0);
+
+                let Some(opened) = self.files.get(index) else {
+                    break;
+                };
+                let mut file = opened.reader.file();
+                let read = file
+                    .seek(SeekFrom::Start(start))
+                    .and_then(|_| return file.read_exact(&mut chunk));
+                read.map_err(|err| return read_error(&path, err))?;
+
+                let mut rem = chunk.as_slice();
+
+                while let Some(nl) = rem.iter().rposition(|&byte| return byte == b'\n') {
+                    let Some((before, with_nl)) = rem.split_at_checked(nl) else {
+                        break;
+                    };
+                    let after = with_nl.get(1..).unwrap_or_default();
+                    rem = before;
+                    let is_last_line = !saw_line;
+                    let is_trailing_empty = !saw_line && after.is_empty() && carry.is_empty();
+                    saw_line = true;
+
+                    if is_trailing_empty {
+                        continue;
+                    }
+                    let line_start = start + nl as u64 + 1;
+                    let line_bytes: Option<&[u8]> = if carry_oversized {
+                        None
+                    } else if carry.is_empty() {
+                        Some(after)
+                    } else if after.len() + carry.len() > MAX_RECORD {
+                        None
+                    } else {
+                        combined.clear();
+                        combined.extend_from_slice(after);
+                        combined.extend_from_slice(&carry);
+                        Some(&combined)
+                    };
+                    carry.clear();
+                    carry_oversized = false;
+
+                    if let Some(bytes) = line_bytes
+                        && scan.inspect(
+                            self,
+                            bytes,
+                            is_active && is_last_line,
+                            index,
+                            line_start,
+                            selection,
+                            output,
+                        )
+                    {
+                        return self.apply_tail_target(scan.target, scan.found_clock);
+                    }
+                }
+
+                if carry_oversized || rem.len() + carry.len() > MAX_RECORD {
+                    carry.clear();
+                    carry_oversized = true;
+                } else if !rem.is_empty() {
+                    let old_len = carry.len();
+                    carry.resize(old_len + rem.len(), 0);
+                    carry.copy_within(..old_len, rem.len());
+
+                    if let Some(prefix) = carry.get_mut(..rem.len()) {
+                        prefix.copy_from_slice(rem);
+                    }
+                }
+
+                end = start;
+            }
+
+            if !carry_oversized
+                && (!carry.is_empty() || length > 0)
+                && scan.inspect(
+                    self,
+                    &carry,
+                    is_active && !saw_line,
+                    index,
+                    0,
+                    selection,
+                    output,
+                )
+            {
+                return self.apply_tail_target(scan.target, scan.found_clock);
+            }
+        }
+
+        return self.apply_tail_target(scan.target, scan.found_clock);
+    }
+
+    fn apply_tail_target(
+        &mut self,
+        target: Option<(usize, u64)>,
+        found_clock: Option<Timestamp>,
+    ) -> Result<(), Error> {
+        let Some((file_index, offset)) = target else {
+            return Ok(());
+        };
+        if file_index == 0 && offset == 0 {
+            return Ok(());
+        }
+        self.files.drain(..file_index);
+        if offset > 0
+            && let Some(file) = self.files.front_mut()
+        {
+            file.reader
+                .seek_to(offset)
+                .map_err(|err| return read_error(&file.path, err))?;
+        }
+        self.clock = found_clock;
+        return Ok(());
+    }
+
     // Reads on until a record matches or the history ends. The active file stays in
     // the queue so that it can be followed.
     fn advance(&mut self, selection: Selection, output: &mut Output<'_>) -> Result<(), Error> {
