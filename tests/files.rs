@@ -1,6 +1,10 @@
 //! Integration tests for `encore_cli::files`.
 
 #![cfg(unix)]
+#![expect(
+    clippy::expect_used,
+    reason = "helpers outside test functions fail the test"
+)]
 
 #[path = "support/pty.rs"]
 mod pty;

@@ -1,6 +1,10 @@
 //! Layered configuration, through the public API.
 
 #![cfg(feature = "config")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside test functions fail the test"
+)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

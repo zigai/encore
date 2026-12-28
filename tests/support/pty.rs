@@ -1,6 +1,12 @@
 //! Pseudo-terminal helpers shared by the terminal tests.
 
 #![allow(dead_code, reason = "each test file uses part of these helpers")]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "a test helper fails the test by panicking"
+)]
 
 use std::env;
 use std::fs::File;

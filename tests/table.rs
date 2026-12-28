@@ -1,6 +1,15 @@
 //! Integration tests for `encore_cli::table`.
 
-use encore_cli::table::{Column, Table, TableOptions, stdout_width};
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    reason = "helpers outside test functions fail the test"
+)]
+
+#[cfg(unix)]
+use encore_cli::table::stdout_width;
+use encore_cli::table::{Column, Table, TableOptions};
 use unicode_width::UnicodeWidthStr;
 
 #[test]

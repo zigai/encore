@@ -8,11 +8,6 @@
 
 mod support;
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "a test helper fails the test by panicking"
-)]
 #[path = "../../tests/support/pty.rs"]
 mod pty;
 

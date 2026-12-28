@@ -2,6 +2,7 @@
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
+use std::mem;
 use std::process::{Command, Stdio};
 
 use crate::cli::{is_broken_pipe, write_broken_pipe_safe};
@@ -121,10 +122,7 @@ pub fn page_if_needed(content: &str, opts: PagerOptions) -> io::Result<()> {
 
     drop(stdout);
 
-    let env_pager = match opts.pager {
-        Some(explicit) => Some(explicit),
-        None => env::var("PAGER").ok(),
-    };
+    let env_pager = opts.pager.or_else(|| return env::var("PAGER").ok());
     let pager_cmd = resolve_pager_command(env_pager.as_deref());
 
     match run_pager(&pager_cmd, content) {
@@ -163,20 +161,21 @@ pub fn run_pager(pager_cmd: &PagerCommand, content: &str) -> io::Result<()> {
     let mut child = cmd.spawn()?;
 
     #[cfg(unix)]
-    if let Some(ref guard) = fg_guard {
+    if let Some(guard) = &fg_guard {
         guard.hand_off_to_child(child.id());
     }
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(err) = stdin.write_all(content.as_bytes()) {
             if !is_broken_pipe(&err) {
-                let _ = child.wait();
+                // The write error is the one to report.
+                drop(child.wait());
                 return Err(err);
             }
         } else if let Err(err) = stdin.flush()
             && !is_broken_pipe(&err)
         {
-            let _ = child.wait();
+            drop(child.wait());
             return Err(err);
         }
     }
@@ -260,7 +259,7 @@ fn split_command(input: &str) -> Vec<String> {
             }
             c if c.is_whitespace() => {
                 if has_token {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push(mem::take(&mut current));
                     has_token = false;
                 }
             }
@@ -286,8 +285,10 @@ fn split_command(input: &str) -> Vec<String> {
 mod unix_job_control {
     use std::ffi::CString;
     use std::io;
+    use std::mem;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+    use std::ptr;
 
     pub(super) struct ForegroundGuard {
         tty_fd: libc::c_int,
@@ -363,15 +364,15 @@ mod unix_job_control {
         // SAFETY: Caller guarantees `tty_fd` is an open controlling terminal descriptor.
         // All libc calls below are async-signal-safe POSIX functions.
         unsafe {
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            let mut old: libc::sigset_t = std::mem::zeroed();
+            let mut set: libc::sigset_t = mem::zeroed();
+            let mut old: libc::sigset_t = mem::zeroed();
             let _ = libc::sigemptyset(&raw mut set);
             let _ = libc::sigaddset(&raw mut set, libc::SIGTTOU);
             let masked = libc::sigprocmask(libc::SIG_BLOCK, &raw const set, &raw mut old) == 0;
             let _ = libc::tcsetpgrp(tty_fd, pgrp);
 
             if masked {
-                let _ = libc::sigprocmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut());
             }
         }
     }

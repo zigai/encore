@@ -2,6 +2,8 @@
 //!
 //! Standard output is not a terminal here, so help is 100 columns wide and plain.
 
+#![expect(clippy::panic, reason = "helpers outside test functions fail the test")]
+
 use std::env;
 use std::fmt::Debug;
 use std::path::PathBuf;

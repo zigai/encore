@@ -1,6 +1,10 @@
 //! Integration tests for `encore_cli::logs`.
 
 #![cfg(all(unix, feature = "logs"))]
+#![expect(
+    clippy::expect_used,
+    reason = "helpers outside test functions fail the test"
+)]
 
 #[path = "logs/clear.rs"]
 mod clear;

@@ -1,12 +1,20 @@
 //! Integration tests for `encore_cli::doctor`.
 
+#![expect(
+    clippy::expect_used,
+    reason = "helpers outside test functions fail the test"
+)]
+
 use std::cell::{Cell, RefCell};
+#[cfg(unix)]
 use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, Args, Command, FromArgMatches, Parser, Subcommand};
@@ -15,9 +23,11 @@ use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
 use encore_cli::doctor::{
     BuildInfo, Check, CheckSpec, CheckStatus, ConfigPath, ConfigStatus, DirPath, Doctor,
     DoctorArgs, DoctorError, Fix, FixResult, InstallInfo, NamedPath, Options, Outcome, Paths,
-    RenderOptions, Repair, Report, Summary, abbreviate_home, check_binary, check_config_file,
-    check_dir_writable, check_path_copies_in, config_status, render_json, render_text,
+    RenderOptions, Repair, Report, Summary, abbreviate_home, check_config_file, check_dir_writable,
+    config_status, render_json, render_text,
 };
+#[cfg(unix)]
+use encore_cli::doctor::{check_binary, check_path_copies_in};
 use encore_cli::version::VersionInfo;
 use serde_json::Value;
 use tempfile::TempDir;

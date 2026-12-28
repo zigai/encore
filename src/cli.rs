@@ -4,7 +4,6 @@ use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::ptr;
@@ -467,13 +466,14 @@ pub fn assert_command_tree(cmd: &Command) {
     cmd.clone().debug_assert();
 
     if let Err(violations) = validate_command_tree(cmd) {
-        let mut details = String::new();
-        for violation in &violations {
-            let _ = writeln!(details, "  - {violation}");
-        }
+        let details: Vec<String> = violations
+            .iter()
+            .map(|violation| return format!("  - {violation}"))
+            .collect();
         assert!(
             violations.is_empty(),
-            "command tree validation failed:\n{details}"
+            "command tree validation failed:\n{}",
+            details.join("\n")
         );
     }
 }
@@ -525,8 +525,9 @@ impl ExitOutput {
         let mut err_stream = io::stderr().lock();
 
         if !self.stderr.is_empty() {
-            let _ = err_stream.write_all(self.stderr.as_bytes());
-            let _ = err_stream.flush();
+            // A failed write to stderr has nowhere left to be reported.
+            drop(err_stream.write_all(self.stderr.as_bytes()));
+            drop(err_stream.flush());
         }
 
         return self.exit_code;

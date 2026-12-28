@@ -438,7 +438,8 @@ impl<W: Write> CursorGuard<W> {
 
 impl<W: Write> Drop for CursorGuard<W> {
     fn drop(&mut self) {
-        let _ = self.restore();
+        // A destructor cannot report the error.
+        drop(self.restore());
     }
 }
 

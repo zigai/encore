@@ -1,5 +1,10 @@
 //! Integration tests for `encore_cli::xdg`.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside test functions fail the test"
+)]
+
 use std::path::Path;
 
 use encore_cli::xdg::{AppDir, DirSource, Dirs, DirsError, Platform};

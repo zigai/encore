@@ -1,6 +1,11 @@
 //! Integration tests for `encore_cli::log_writer`.
 
 #![cfg(all(unix, feature = "log-writer"))]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers outside test functions fail the test"
+)]
 
 #[path = "support/pty.rs"]
 mod pty;

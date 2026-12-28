@@ -1,6 +1,11 @@
 //! Shell completion scripts, checked in the real shells.
 
 #![cfg(all(unix, feature = "completion"))]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers outside test functions fail the test"
+)]
 
 use std::fs;
 use std::io::{self, Write};

@@ -1,12 +1,20 @@
 //! Integration tests for `encore_cli::cli`.
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers outside test functions fail the test"
+)]
+
 #[cfg(unix)]
 #[path = "support/pty.rs"]
 mod pty;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fmt::Debug;
 use std::io::{self, Write};
 use std::net::SocketAddr;

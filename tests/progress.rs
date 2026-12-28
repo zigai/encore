@@ -1,6 +1,10 @@
 //! Integration tests for `encore_cli::progress`.
 
 #![cfg(all(unix, feature = "progress"))]
+#![expect(
+    clippy::expect_used,
+    reason = "helpers outside test functions fail the test"
+)]
 
 #[path = "support/pty.rs"]
 mod pty;

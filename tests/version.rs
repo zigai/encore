@@ -1,5 +1,7 @@
 //! Integration tests for `encore_cli::version` and `--version` handling.
 
+#![expect(clippy::panic, reason = "helpers outside test functions fail the test")]
+
 use std::fmt::Debug;
 
 use clap::{Parser, Subcommand};

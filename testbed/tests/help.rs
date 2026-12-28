@@ -9,11 +9,6 @@
 #[expect(dead_code, reason = "each test file uses part of these helpers")]
 mod support;
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "a test helper fails the test by panicking"
-)]
 #[path = "../../tests/support/pty.rs"]
 mod pty;
 
