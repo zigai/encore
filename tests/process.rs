@@ -1,4 +1,4 @@
-//! Integration tests for `encore::process`.
+//! Integration tests for `encore_cli::process`.
 
 #![cfg(unix)]
 
@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use encore::process::{Completion, ProcessGroup, ProcessOptions};
+use encore_cli::process::{Completion, ProcessGroup, ProcessOptions};
 use pty::{LIMIT, Pty, Reaped, new_session, scenario, scenario_command};
 
 const GRACE: Duration = Duration::from_millis(100);

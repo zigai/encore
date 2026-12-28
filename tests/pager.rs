@@ -1,6 +1,6 @@
-//! Integration tests for `encore::pager`.
+//! Integration tests for `encore_cli::pager`.
 
-use encore::pager::{PagerCommand, resolve_pager_command, run_pager, should_page};
+use encore_cli::pager::{PagerCommand, resolve_pager_command, run_pager, should_page};
 
 #[test]
 fn should_page_skips_non_tty_disabled_and_short_output() {

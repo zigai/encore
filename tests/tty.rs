@@ -1,4 +1,4 @@
-//! Integration tests for `encore::tty`.
+//! Integration tests for `encore_cli::tty`.
 
 #![cfg(unix)]
 
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use encore::tty::{ResizeWatcher, interface_streams, window_size};
+use encore_cli::tty::{ResizeWatcher, interface_streams, window_size};
 use pty::{LIMIT, Pty, Reaped, new_session, scenario, scenario_command};
 use signal_hook::flag;
 

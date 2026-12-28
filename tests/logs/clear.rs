@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 
-use encore::logs::{Console, Journal, Layout, LogFile, Source};
+use encore_cli::logs::{Console, Journal, Layout, LogFile, Source};
 
 use super::pty::LIMIT;
 use super::{Run, Terminal, layout, run, run_on};

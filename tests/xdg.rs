@@ -1,8 +1,8 @@
-//! Integration tests for `encore::xdg`.
+//! Integration tests for `encore_cli::xdg`.
 
 use std::path::Path;
 
-use encore::xdg::{AppDir, DirSource, Dirs, DirsError, Platform};
+use encore_cli::xdg::{AppDir, DirSource, Dirs, DirsError, Platform};
 
 const PLATFORMS: [Platform; 3] = [Platform::Unix, Platform::MacOs, Platform::Windows];
 

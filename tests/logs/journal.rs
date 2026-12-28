@@ -5,7 +5,7 @@ use std::path::Path;
 
 pub(crate) use super::follow::follow_until;
 use super::{in_child, run_on};
-use encore::logs::{Journal, Layout, Source};
+use encore_cli::logs::{Journal, Layout, Source};
 
 /// Stands in for `journalctl`: the journal is the file `journal`, one entry per line,
 /// and one entry arrives right after the history was read.

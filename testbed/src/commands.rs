@@ -12,12 +12,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use encore::doctor::DoctorArgs;
-use encore::logs::Args as LogsArgs;
-use encore::pager::{self, PagerOptions};
-use encore::run::{App, BrokenPipePolicy, Context, Failure};
-use encore::term::{self, CursorGuard};
-use encore::version::VersionInfo;
+use encore_cli::doctor::DoctorArgs;
+use encore_cli::logs::Args as LogsArgs;
+use encore_cli::pager::{self, PagerOptions};
+use encore_cli::run::{App, BrokenPipePolicy, Context, Failure};
+use encore_cli::term::{self, CursorGuard};
+use encore_cli::version::VersionInfo;
 use signal_hook::flag;
 
 use crate::signals::{self, ChildrenArgs};

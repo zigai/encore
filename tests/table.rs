@@ -1,6 +1,6 @@
-//! Integration tests for `encore::table`.
+//! Integration tests for `encore_cli::table`.
 
-use encore::table::{Column, Table, TableOptions, stdout_width};
+use encore_cli::table::{Column, Table, TableOptions, stdout_width};
 use unicode_width::UnicodeWidthStr;
 
 #[test]

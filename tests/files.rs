@@ -1,4 +1,4 @@
-//! Integration tests for `encore::files`.
+//! Integration tests for `encore_cli::files`.
 
 #![cfg(unix)]
 
@@ -12,7 +12,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use encore::files::{atomic_write, create_output, open_input};
+use encore_cli::files::{atomic_write, create_output, open_input};
 use pty::{Reaped, scenario, scenario_command};
 
 fn read(path: &Path) -> String {

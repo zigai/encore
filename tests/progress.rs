@@ -1,4 +1,4 @@
-//! Integration tests for `encore::progress`.
+//! Integration tests for `encore_cli::progress`.
 
 #![cfg(all(unix, feature = "progress"))]
 
@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use encore::progress::{ProgressOptions, Spinner, Status};
+use encore_cli::progress::{ProgressOptions, Spinner, Status};
 use pty::{Pty, Reaped, scenario, scenario_command};
 
 const HIDE_CURSOR: &str = "\x1b[?25l";

@@ -1,4 +1,4 @@
-//! Integration tests for `encore::log_writer`.
+//! Integration tests for `encore_cli::log_writer`.
 
 #![cfg(all(unix, feature = "log-writer"))]
 
@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-use encore::log_writer::LogWriter;
+use encore_cli::log_writer::LogWriter;
 use pty::{LIMIT, Reaped, scenario, scenario_command};
 use serde_json::Value;
 
@@ -145,7 +145,7 @@ mod reentrant {
     use std::time::{Duration, Instant};
     use std::{mem, process, ptr};
 
-    use encore::log_writer::LogWriter;
+    use encore_cli::log_writer::LogWriter;
 
     use super::{LIMIT, read, record};
 

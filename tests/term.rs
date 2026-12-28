@@ -1,11 +1,11 @@
-//! Integration tests for `encore::term`.
+//! Integration tests for `encore_cli::term`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use encore::cli::EXIT_USAGE;
-use encore::term::{
+use encore_cli::cli::EXIT_USAGE;
+use encore_cli::term::{
     ConfirmError, CursorGuard, color_enabled_with_env, confirm_with_io, escape_controls,
     reset_sigpipe, terminal_height_from_env, terminal_size_from_env,
 };

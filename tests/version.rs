@@ -1,10 +1,10 @@
-//! Integration tests for `encore::version` and `--version` handling.
+//! Integration tests for `encore_cli::version` and `--version` handling.
 
 use std::fmt::Debug;
 
 use clap::{Parser, Subcommand};
-use encore::cli::{EXIT_OK, ParseOutcome, PrepareOptions, parse_from_with};
-use encore::version::{VersionInfo, version_info_from_build};
+use encore_cli::cli::{EXIT_OK, ParseOutcome, PrepareOptions, parse_from_with};
+use encore_cli::version::{VersionInfo, version_info_from_build};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -117,7 +117,7 @@ fn version_in_text_mode_lists_only_the_known_details() {
 #[test]
 fn version_info_without_build_variables_holds_only_the_package_version() {
     assert_eq!(
-        encore::version_info!(),
+        encore_cli::version_info!(),
         VersionInfo::new(env!("CARGO_PKG_VERSION"))
     );
     assert_eq!(

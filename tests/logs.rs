@@ -1,4 +1,4 @@
-//! Integration tests for `encore::logs`.
+//! Integration tests for `encore_cli::logs`.
 
 #![cfg(all(unix, feature = "logs"))]
 
@@ -23,11 +23,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command, Parser, Subcommand, value_parser};
-use encore::cli::{ParseOutcome, parse_from};
-use encore::logs::{
+use encore_cli::cli::{ParseOutcome, parse_from};
+use encore_cli::logs::{
     self, Console, Error, Layout, Level, LogFile, LogRecord, ParsedLine, Source, Spec,
 };
-use encore::run::App;
+use encore_cli::run::App;
 use pty::{Reaped, scenario, scenario_command};
 use tempfile::TempDir;
 
@@ -720,7 +720,7 @@ fn derive_commands_run_bare_with_the_global_flags_of_the_app() {
 #[test]
 fn the_command_meets_the_cli_contract() {
     use clap::CommandFactory;
-    use encore::testing::{Contract, Rule};
+    use encore_cli::testing::{Contract, Rule};
 
     Contract::new(DemoCli::command)
         .allow(Rule::Version)

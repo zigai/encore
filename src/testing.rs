@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use clap::Command;
-//! use encore::testing::{Contract, Rule};
+//! use encore_cli::testing::{Contract, Rule};
 //!
 //! Contract::new(|| Command::new("demo").about("Demo tool"))
 //!     .allow(Rule::Version)
@@ -138,7 +138,7 @@ type JsonErrorCheck = Box<dyn Fn(&str, &str) -> Result<(), String>>;
 /// Checks the command built by a factory against encore's CLI rules.
 ///
 /// The check reads the command tree as [`prepare_with`] leaves it and parses probe
-/// command lines with [`encore::cli`](crate::cli). It runs no application handler,
+/// command lines with [`encore_cli::cli`](crate::cli). It runs no application handler,
 /// but parsing does run the command's value parsers.
 pub struct Contract<F> {
     factory: F,

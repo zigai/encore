@@ -7,10 +7,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use encore::completion::{Completion, Shell};
-use encore::logs;
-use encore::run::{App, Failure};
-use encore::term::ConfirmError;
+use encore_cli::completion::{Completion, Shell};
+use encore_cli::logs;
+use encore_cli::run::{App, Failure};
+use encore_cli::term::ConfirmError;
 
 #[derive(Debug, Parser)]
 #[command(name = "lets", about = "Run tasks")]

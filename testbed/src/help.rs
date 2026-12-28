@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use encore::run::{App, Failure};
-use encore::version::VersionInfo;
+use encore_cli::run::{App, Failure};
+use encore_cli::version::VersionInfo;
 
 /// Keep a fleet of workers in step with the repository that describes them.
 #[derive(Debug, Parser)]

@@ -24,7 +24,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
-use encore::run::{App, Failure};
+use encore_cli::run::{App, Failure};
 use pty::{Pty, Reaped};
 
 use support::{LEAVE_ALT_SCREEN, Output, Process, SHOW_CURSOR, Terminal, run, testbed};

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use encore::logs::{LogFile, Source};
+use encore_cli::logs::{LogFile, Source};
 
 use super::{entry, in_child, log_in, messages, run};
 

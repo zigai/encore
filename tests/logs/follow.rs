@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use encore::logs::{Console, Layout, LogFile, Source};
+use encore_cli::logs::{Console, Layout, LogFile, Source};
 
 use super::pty::LIMIT;
 use super::{Run, at, layout, messages, piped, run};

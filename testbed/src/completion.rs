@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-use encore::completion::Completion;
-use encore::run::App;
+use encore_cli::completion::Completion;
+use encore_cli::run::App;
 
 #[derive(Debug, Parser)]
 #[command(name = "show-files", about = "Show files")]

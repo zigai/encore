@@ -1,4 +1,4 @@
-//! Integration tests for `encore::cli`.
+//! Integration tests for `encore_cli::cli`.
 
 #[cfg(unix)]
 #[path = "support/pty.rs"]
@@ -20,13 +20,13 @@ use std::process::Stdio;
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
-use encore::cli::{
+use encore_cli::cli::{
     CommandTreeError, EXIT_ERROR, EXIT_OK, EXIT_SIGPIPE, EXIT_USAGE, ExitOutput, JsonError,
     ParseOutcome, PrepareOptions, assert_command_tree, exit_code_for_io, is_broken_pipe,
     parse_command_from, parse_from, parse_from_with, prepare, validate_command_tree, write_json,
     write_json_line,
 };
-use encore::version::VersionInfo;
+use encore_cli::version::VersionInfo;
 
 #[derive(Debug, Parser)]
 #[command(name = "demo", version = "1.2.3", about = "Demo CLI tool")]

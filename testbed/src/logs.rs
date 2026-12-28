@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use encore::completion::Completion;
-use encore::log_writer::LogWriter;
-use encore::logs::{Args, Journal, Layout, LogFile, Request, Source, Spec};
-use encore::run::{App, Context, Failure};
-use encore::xdg::{Dirs, DirsError};
+use encore_cli::completion::Completion;
+use encore_cli::log_writer::LogWriter;
+use encore_cli::logs::{Args, Journal, Layout, LogFile, Request, Source, Spec};
+use encore_cli::run::{App, Context, Failure};
+use encore_cli::xdg::{Dirs, DirsError};
 
 // Small enough that a few records rotate the log.
 const MAX_BYTES: u64 = 400;

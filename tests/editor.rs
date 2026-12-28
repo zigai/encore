@@ -1,4 +1,4 @@
-//! Integration tests for `encore::editor`.
+//! Integration tests for `encore_cli::editor`.
 
 #![cfg(unix)]
 
@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use encore::editor::{EditError, EditOptions, edit_with};
+use encore_cli::editor::{EditError, EditOptions, edit_with};
 use pty::{LIMIT, Pty, Reaped, new_session, scenario, scenario_command};
 use tempfile::TempDir;
 

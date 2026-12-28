@@ -7,7 +7,9 @@ description = "Build script support that records a CLI's version, commit, date, 
 authors = ["zigai <ziga.ivansek@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zigai/encore"
-publish = false
+keywords = ["cli", "build", "version", "git"]
+categories = ["development-tools::build-utils"]
+publish = true
 
 [dev-dependencies]
 tempfile = "3"

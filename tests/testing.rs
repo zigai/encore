@@ -1,4 +1,4 @@
-//! Integration tests for `encore::testing`.
+//! Integration tests for `encore_cli::testing`.
 #![cfg(feature = "testing")]
 
 #[cfg(unix)]
@@ -15,13 +15,13 @@ use clap::{
     Arg, ArgAction, ArgMatches, Command, CommandFactory, Parser, Subcommand, ValueEnum,
     value_parser,
 };
-use encore::cli::PrepareOptions;
+use encore_cli::cli::PrepareOptions;
 #[cfg(feature = "completion")]
-use encore::completion::Completion;
-use encore::doctor::DoctorArgs;
-use encore::run::{App, Failure};
-use encore::testing::{Contract, Rule, Violation};
-use encore::version::VersionInfo;
+use encore_cli::completion::Completion;
+use encore_cli::doctor::DoctorArgs;
+use encore_cli::run::{App, Failure};
+use encore_cli::testing::{Contract, Rule, Violation};
+use encore_cli::version::VersionInfo;
 #[cfg(unix)]
 use pty::{Pty, Reaped};
 

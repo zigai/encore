@@ -9,12 +9,12 @@ use std::process::{Command as Process, Output, Stdio};
 
 use clap::builder::PossibleValue;
 use clap::{Arg, ArgAction, Command};
-use encore::cli::{
+use encore_cli::cli::{
     self, EXIT_ERROR, EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, PrepareOptions,
 };
-use encore::completion::{Completion, Shell};
+use encore_cli::completion::{Completion, Shell};
 #[cfg(feature = "logs")]
-use encore::logs::Layout;
+use encore_cli::logs::Layout;
 use tempfile::TempDir;
 
 const SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
@@ -321,7 +321,7 @@ fn the_shell_argument_is_described_apart_from_the_command() {
 #[cfg(feature = "testing")]
 #[test]
 fn the_contract_accepts_encores_completion_and_reports_a_conflict() {
-    use encore::testing::{Contract, Rule};
+    use encore_cli::testing::{Contract, Rule};
 
     let options = |style| {
         let mut options = PrepareOptions::new();

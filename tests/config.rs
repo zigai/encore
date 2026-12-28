@@ -8,10 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser};
-use encore::config::{CommandArgs, Config, ConfigArgs, ConfigError, Layer, Loader, Setting};
-use encore::doctor::{self, CheckStatus, Doctor};
-use encore::run::{App, Failure};
-use encore::version::VersionInfo;
+use encore_cli::config::{CommandArgs, Config, ConfigArgs, ConfigError, Layer, Loader, Setting};
+use encore_cli::doctor::{self, CheckStatus, Doctor};
+use encore_cli::run::{App, Failure};
+use encore_cli::version::VersionInfo;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};

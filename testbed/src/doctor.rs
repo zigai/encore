@@ -10,11 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use encore::doctor::{
+use encore_cli::doctor::{
     self, CheckSpec, ConfigPath, Doctor, Fix, NamedPath, Options, Outcome, Paths, Repair,
 };
-use encore::version::VersionInfo;
-use encore::xdg::{AppDir, Dirs, DirsError};
+use encore_cli::version::VersionInfo;
+use encore_cli::xdg::{AppDir, Dirs, DirsError};
 
 const TOOL_LIMIT: Duration = Duration::from_secs(2);
 

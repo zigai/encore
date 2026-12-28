@@ -1,4 +1,4 @@
-//! Integration tests for `encore::doctor`.
+//! Integration tests for `encore_cli::doctor`.
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgAction, Args, Command, FromArgMatches, Parser, Subcommand};
 
-use encore::cli::{EXIT_ERROR, EXIT_OK};
-use encore::doctor::{
+use encore_cli::cli::{EXIT_ERROR, EXIT_OK};
+use encore_cli::doctor::{
     BuildInfo, Check, CheckSpec, CheckStatus, ConfigPath, ConfigStatus, DirPath, Doctor,
     DoctorArgs, DoctorError, Fix, FixResult, InstallInfo, NamedPath, Options, Outcome, Paths,
     RenderOptions, Repair, Report, Summary, abbreviate_home, check_binary, check_config_file,
     check_dir_writable, check_path_copies_in, config_status, render_json, render_text,
 };
-use encore::version::VersionInfo;
+use encore_cli::version::VersionInfo;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -904,7 +904,7 @@ fn a_socket_check_removes_no_stale_socket_and_sends_nothing() {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
-    use encore::doctor::check_socket;
+    use encore_cli::doctor::check_socket;
 
     let tmp = TempDir::new().expect("tempdir");
     let live = tmp.path().join("live.sock");

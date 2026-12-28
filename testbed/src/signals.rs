@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
-use encore::process::{ProcessGroup, ProcessOptions};
-use encore::run::{BrokenPipePolicy, Context};
+use encore_cli::process::{ProcessGroup, ProcessOptions};
+use encore_cli::run::{BrokenPipePolicy, Context};
 use signal_hook::flag;
 
 const LINGER: Duration = Duration::from_secs(30);

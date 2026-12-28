@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use clap::{Arg, ArgMatches, Command, FromArgMatches};
-use encore::config::{CommandArgs, ConfigArgs, Loader};
-use encore::doctor::{self, Doctor, Paths};
-use encore::run::{Context, Failure};
-use encore::version::VersionInfo;
+use encore_cli::config::{CommandArgs, ConfigArgs, Loader};
+use encore_cli::doctor::{self, Doctor, Paths};
+use encore_cli::run::{Context, Failure};
+use encore_cli::version::VersionInfo;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize)]

@@ -1,4 +1,4 @@
-//! Integration tests for the help that `encore::cli` renders.
+//! Integration tests for the help that `encore_cli::cli` renders.
 //!
 //! Standard output is not a terminal here, so help is 100 columns wide and plain.
 
@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgGroup, Command, CommandFactory, Parser, Subcommand, ValueEnum};
-use encore::cli::{
+use encore_cli::cli::{
     EXIT_OK, EXIT_USAGE, ExitOutput, ParseOutcome, PrepareOptions, parse_command_from, parse_from,
     render_help,
 };
