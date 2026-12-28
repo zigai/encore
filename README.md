@@ -1,6 +1,7 @@
 # encore
 
-[![release](https://img.shields.io/badge/release-v0.4.2-blue?logo=github&labelColor=30363d)](https://github.com/zigai/encore/releases/latest)
+[![docs.rs](https://img.shields.io/docsrs/encore-cli?label=docs.rs&logo=docsdotrs&labelColor=30363d)](https://docs.rs/encore-cli)
+[![crates.io](https://img.shields.io/crates/v/encore-cli?label=crates.io&color=blue&logo=rust&labelColor=30363d)](https://crates.io/crates/encore-cli)
 [![Rust](https://img.shields.io/badge/Rust-1.97+-blue?logo=rust&logoColor=white&labelColor=30363d)](Cargo.toml)
 [![license](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?labelColor=30363d)](#license)
 
