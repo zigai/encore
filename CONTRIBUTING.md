@@ -3,8 +3,8 @@
 ## Environment
 
 Install Rust with [rustup](https://rustup.rs/). This repository uses Rust 2024,
-declares Rust 1.97 as its minimum supported Rust version (MSRV), and uses
-`stable` for normal development.
+declares Rust 1.97 as its minimum supported Rust version (MSRV), and pins
+Rust 1.99.1 in `rust-toolchain.toml` for normal development.
 
 [`just`](https://github.com/casey/just) is the documented command runner. Cargo commands remain
 available directly when `just` is not installed.
