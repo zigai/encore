@@ -182,7 +182,7 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`], which carries the exit code, without printing it. Lines
+    /// Returns an [`enum@Error`], which carries the exit code, without printing it. Lines
     /// that cannot be shown are warned about on the error stream and do not fail.
     pub fn run(&self, source: &Source, console: &mut Console<'_>) -> Result<(), Error> {
         let result = match &self.action {

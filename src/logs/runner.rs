@@ -17,7 +17,7 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns the [`Failure`] the runner reports for an [`Error`](super::Error).
+    /// Returns the [`Failure`] the runner reports for an [`Error`](enum@super::Error).
     pub fn run_in(&self, source: &Source, context: &Context) -> Result<(), Failure> {
         let shutdown = self.follows().then(|| return context.shutdown());
         let stopped = || return shutdown.as_ref().is_some_and(Shutdown::is_cancelled);
