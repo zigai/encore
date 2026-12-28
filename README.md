@@ -6,9 +6,9 @@
 
 A Rust companion library for Clap CLIs.
 
-- **Entry point and parsing.** Wrap a Clap `Parser` or `Command` in `encore::run::App` for aligned help, stream-separated parsing, text or JSON errors, exit codes, signals, and terminal cleanup.
-- **Terminal and system plumbing.** Render thin-rule tables, page long output through `$PAGER`, manage child process groups, resolve XDG paths, edit temporary files, and write files atomically.
-- **Ready-made commands.** Drop in `doctor` diagnostics with `--fix` repairs, layered TOML/env/flag `config`, log viewing and rotation, shell completions, and CLI test checks.
+- **Entry point and parsing.** Wrap a Clap `Parser` or `Command` in `encore::run::App` for aligned help, text or JSON errors, exit codes, signals, and terminal cleanup.
+- **Terminal and system plumbing.** Thin-rule tables, `$PAGER` paging, child process groups, XDG paths, temp-file editing, and atomic writes.
+- **Ready-made commands.** Drop in `doctor`, layered `config`, `logs`, and shell completions.
 
 ## Installation
 
@@ -16,13 +16,7 @@ A Rust companion library for Clap CLIs.
 cargo add encore --git https://github.com/zigai/encore
 ```
 
-Requires Rust 1.97 or newer. Enable optional modules with Cargo features (`completion`, `config`, `logs`, `log-writer`, `progress`, `testing`).
-
-To populate `--version` with Git tag, commit, date, and dirty state, also add `encore-build`, call `encore_build::emit()` (or `emit_package()` in a multi-package repository) from `build.rs`, and pass `encore::version_info!()` to `App::version`:
-
-```sh
-cargo add --build encore-build --git https://github.com/zigai/encore
-```
+Requires Rust 1.97 or newer.
 
 ## Quick start
 
