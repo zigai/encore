@@ -27,7 +27,7 @@ use tempfile::TempDir;
 const EDITOR: &str = r#"#!/bin/sh
 for file; do :; done
 printf '%s\n' "$*" > "$RECORD/arguments"
-stat -c %a "$file" > "$RECORD/mode"
+ls -l "$file" | cut -c 1-10 > "$RECORD/mode"
 printf '%s' "$file" > "$RECORD/path"
 eval "$ACTION"
 "#;
@@ -126,7 +126,7 @@ fn quoted_editor_with_arguments_edits_a_private_file_and_removes_it() {
 
     let path = editing.read("path");
     assert_eq!(editing.read("arguments"), format!("--wait {path}\n"));
-    assert_eq!(editing.read("mode"), "600\n");
+    assert_eq!(editing.read("mode"), "-rw-------\n");
     assert!(path.ends_with(".toml"), "{path}");
     editing.assert_temporary_file_removed();
 }
@@ -214,6 +214,7 @@ fn interrupt_ends_the_editor_and_still_removes_the_file() {
 }
 
 // Running means neither gone nor a zombie.
+#[cfg(target_os = "linux")]
 fn is_running(pid: &str) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     return stat

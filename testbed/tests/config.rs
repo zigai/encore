@@ -13,11 +13,14 @@ mod support;
 
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use pty::{Pty, Reaped, new_session};
@@ -749,6 +752,11 @@ fn a_set_reads_the_file_only_after_it_holds_the_lock() {
     assert_eq!(home.text(), "port = 1\nretries = 2\nname = \"second\"\n");
 }
 
+// A script that edits the file in place; the option for that differs between seds.
+fn substitute(from: &str, to: &str) -> String {
+    return format!("text=$(sed 's/{from}/{to}/' \"$1\"); printf '%s\\n' \"$text\" > \"$1\"");
+}
+
 #[test]
 fn edit_saves_a_valid_text_and_nothing_otherwise() {
     let home = Home::new();
@@ -757,7 +765,7 @@ fn edit_saves_a_valid_text_and_nothing_otherwise() {
     assert!(terminal.finish().contains("No changes made."));
     assert!(!home.config().exists());
 
-    let (terminal, mut child) = on_terminal(home.editor("sed -i 's/# port = 0/port = 6/' \"$1\""));
+    let (terminal, mut child) = on_terminal(home.editor(&substitute("# port = 0", "port = 6")));
     assert!(child.wait().success(), "{}", terminal.finish());
     assert!(home.text().contains("\nport = 6\n"), "{}", home.text());
 }
@@ -779,8 +787,11 @@ fn an_invalid_edit_is_kept_and_can_be_reopened() {
     assert_eq!(home.kept(), ["port = \"x\"\n# mine\n"]);
 
     // The second round gets the text of the first and repairs it.
-    let repair = "if grep -q mine \"$1\"; then sed -i 's/\"x\"/8/' \"$1\"; else printf 'port = \"x\"\\n# mine\\n' > \"$1\"; fi";
-    let (mut terminal, mut child) = on_terminal(home.editor(repair));
+    let repair = format!(
+        "if grep -q mine \"$1\"; then {}; else {broken}; fi",
+        substitute("\"x\"", "8")
+    );
+    let (mut terminal, mut child) = on_terminal(home.editor(&repair));
     terminal.wait_for("Reopen the editor");
     terminal.send(b"y\n");
     assert!(child.wait().success(), "{}", terminal.finish());

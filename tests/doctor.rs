@@ -846,7 +846,7 @@ fn a_repair_is_offered_only_for_findings_it_can_fix() {
     assert_eq!(report.automatic_fix_count(), 0);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn process_is_gone(pid: &str) -> bool {
     let started = Instant::now();
     loop {

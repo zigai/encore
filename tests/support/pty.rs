@@ -177,7 +177,7 @@ pub(crate) fn new_session(command: &mut Command, controlling: bool) {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if controlling && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if controlling && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             return Ok(());

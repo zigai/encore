@@ -136,7 +136,7 @@ fn piped_stdout_gets_the_data_and_the_terminal_gets_the_interface() {
     // SAFETY: `ioctl` is async-signal-safe and runs after `setsid` above.
     unsafe {
         command.pre_exec(|| {
-            if libc::ioctl(2, libc::TIOCSCTTY, 0) < 0 {
+            if libc::ioctl(2, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             return Ok(());

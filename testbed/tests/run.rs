@@ -283,6 +283,7 @@ fn a_panic_in_json_mode_prints_only_the_envelope() {
     assert_eq!(value["error"]["code"], "internal_error");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn losing_output_to_a_full_device_fails() {
     for args in [&["fill"][..], &["--help"][..], &["stream"][..]] {

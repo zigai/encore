@@ -71,7 +71,7 @@ impl Process {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::isatty(0) == 1 && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                if libc::isatty(0) == 1 && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 return Ok(());
@@ -200,7 +200,7 @@ impl Terminal {
     fn start(command: &mut Command, ignored: &'static [libc::c_int], pipe_stdout: bool) -> Self {
         let mut master = -1;
         let mut slave = -1;
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
@@ -213,8 +213,8 @@ impl Terminal {
                 &raw mut master,
                 &raw mut slave,
                 ptr::null_mut(),
-                ptr::null(),
-                &raw const size,
+                ptr::null_mut(),
+                &raw mut size,
             )
         };
         assert_eq!(opened, 0, "openpty: {}", io::Error::last_os_error());

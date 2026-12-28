@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -235,10 +235,16 @@ fn wait_until_started(directory: &Path) {
 
 fn wait_until_gone(directory: &Path) {
     let pid = fs::read_to_string(directory.join("pid")).expect("pid");
-    let status = PathBuf::from(format!("/proc/{}/stat", pid.trim()));
     let started = Instant::now();
     // A zombie has ended and only waits to be reaped by whoever adopted it.
-    while fs::read_to_string(&status).is_ok_and(|status| return !status.contains(") Z ")) {
+    loop {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .expect("ps");
+        if ps.stdout.is_empty() || ps.stdout.starts_with(b"Z") {
+            return;
+        }
         assert!(started.elapsed() < LIMIT, "journalctl is still running");
         thread::sleep(Duration::from_millis(5));
     }

@@ -166,8 +166,7 @@ fn terminal_scenario() {
 
     match scenario.as_str() {
         "exits" => {
-            // Field 5 of `stat` is the process group, field 8 the terminal's foreground.
-            let script = "read -r _ _ _ _ group _ _ foreground _ < /proc/$$/stat; \
+            let script = "set -- $(ps -o pgid= -o tpgid= -p $$); group=$1 foreground=$2; \
                           [ \"$group\" = \"$foreground\" ] && [ \"$group\" = \"$$\" ]";
             let status = run_foreground(shell(script, directory))
                 .expect("spawn")

@@ -149,6 +149,7 @@ fn wait_for_file(path: &Path) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn is_running(pid: &str) -> bool {
     // A zombie has ended and only waits for its new parent to reap it.
     return fs::read_to_string(format!("/proc/{pid}/stat"))
