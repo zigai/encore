@@ -508,9 +508,15 @@ mod unix {
     }
 
     fn signal_group(group: libc::pid_t, number: libc::c_int) -> io::Result<()> {
-        return match signal(group, number) {
-            Err(err) if err.raw_os_error() != Some(libc::ESRCH) => Err(err),
-            _ => Ok(()),
+        let Err(err) = signal(group, number) else {
+            return Ok(());
+        };
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            // Apple systems answer this for a group whose processes have all ended but
+            // are not reaped yet.
+            Some(libc::EPERM) if cfg!(target_vendor = "apple") => Ok(()),
+            _ => Err(err),
         };
     }
 
