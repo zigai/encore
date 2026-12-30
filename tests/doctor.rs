@@ -6,7 +6,6 @@
 )]
 
 use std::cell::{Cell, RefCell};
-#[cfg(unix)]
 use std::env;
 use std::fs;
 use std::io;
@@ -14,8 +13,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(unix)]
 use std::thread;
+use std::time::Duration;
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Arg, ArgAction, Args, Command, FromArgMatches, Parser, Subcommand};
 
@@ -26,7 +26,6 @@ use encore_cli::doctor::{
     RenderOptions, Repair, Report, Summary, abbreviate_home, check_config_file, check_dir_writable,
     config_status, render_json, render_text,
 };
-#[cfg(unix)]
 use encore_cli::doctor::{check_binary, check_path_copies_in};
 use encore_cli::version::VersionInfo;
 use serde_json::Value;
@@ -1342,4 +1341,53 @@ fn the_path_header_describes_what_the_repairs_left() {
     assert_eq!(status(Options::default()), ConfigStatus::NotFound);
     assert!(!file.exists());
     assert_eq!(status(fix_options()), ConfigStatus::Loaded);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_path_copies_and_binary_checks_find_exe_and_cmd() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("bin-a");
+    let dir_b = tmp.path().join("bin-b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+
+    let empty_path = env::join_paths([&dir_a, &dir_b]).expect("join paths");
+    let missing = check_path_copies_in("mytool", Some(&empty_path));
+    assert_eq!(missing.status, CheckStatus::Info);
+
+    let tool_a = dir_a.join("mytool.cmd");
+    fs::write(&tool_a, "@echo off\r\necho mytool 1.2.3\r\n").expect("write tool a");
+
+    let single = check_path_copies_in("mytool", Some(&empty_path));
+    assert_eq!(single.status, CheckStatus::Ok);
+    assert!(single.message.contains("mytool.cmd"));
+
+    let tool_b = dir_b.join("mytool.exe");
+    fs::write(&tool_b, b"").expect("write tool b");
+
+    let dup = check_path_copies_in("mytool", Some(&empty_path));
+    assert_eq!(dup.status, CheckStatus::Warn);
+    assert_eq!(dup.details.len(), 2);
+
+    let tool_a_path = tool_a.display().to_string();
+    let report = collect(
+        &doctor().check(CheckSpec::new("tools.mytool", "Tools", move || {
+            return Ok(check_binary(&tool_a_path, &[], Duration::from_secs(5)));
+        })),
+        Options::default(),
+    );
+    assert_eq!(report.checks[0].status, CheckStatus::Ok);
+
+    let cmd_report = collect(
+        &doctor().check(CheckSpec::new("tools.cmd", "Tools", || {
+            return Ok(check_binary(
+                "cmd",
+                &["/C", "echo ok"],
+                Duration::from_secs(5),
+            ));
+        })),
+        Options::default(),
+    );
+    assert_eq!(cmd_report.checks[0].status, CheckStatus::Ok);
 }

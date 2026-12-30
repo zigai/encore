@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::checks::is_executable_file;
+use super::checks::{current_pathext, find_executable};
 use super::report::Fix;
 use super::runner::Outcome;
 use crate::process::{ProcessGroup, ProcessOptions};
@@ -66,16 +66,9 @@ pub fn check_binary(name: &str, version_args: &[&str], timeout: Duration) -> Out
 }
 
 fn find(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let path = PathBuf::from(name);
-        return is_executable_file(&path).then_some(path);
-    }
-
-    let path = env::var_os("PATH")?;
-    return env::split_paths(&path)
-        .filter(|dir| return !dir.as_os_str().is_empty())
-        .map(|dir| return dir.join(name))
-        .find(|candidate| return is_executable_file(candidate));
+    let path_var = env::var_os("PATH");
+    let pathext = current_pathext();
+    return find_executable(name, path_var.as_deref(), pathext.as_deref(), cfg!(windows));
 }
 
 // The status is `None` when the time ran out.

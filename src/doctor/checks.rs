@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::env;
 #[cfg(unix)]
 use std::ffi::CString;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
 use std::io;
@@ -12,9 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::mpsc;
 #[cfg(unix)]
@@ -27,6 +25,8 @@ use super::runner::{Outcome, isolate};
 
 #[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 /// Implements the `install.path` check against the current `PATH` environment variable.
 ///
@@ -42,24 +42,37 @@ pub fn check_path_copies(bin_name: &str) -> Check {
 /// Testable variant of [`check_path_copies`] taking an explicit `PATH` value.
 #[must_use]
 pub fn check_path_copies_in(bin_name: &str, path_var: Option<&OsStr>) -> Check {
+    let pathext = current_pathext();
+    return check_path_copies_with(bin_name, path_var, pathext.as_deref(), cfg!(windows));
+}
+
+fn check_path_copies_with(
+    bin_name: &str,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    use_pathext: bool,
+) -> Check {
     let mut seen_canonical = HashSet::new();
     let mut found = Vec::new();
+    let names = executable_names(bin_name, pathext, use_pathext);
 
     if let Some(raw_path) = path_var {
         for dir in env::split_paths(raw_path) {
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = dir.join(bin_name);
-            if !is_executable_file(&candidate) {
-                continue;
-            }
-            let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| {
-                return candidate.clone();
-            });
+            for name in &names {
+                let candidate = dir.join(name);
+                if !is_executable_file(&candidate) {
+                    continue;
+                }
+                let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| {
+                    return candidate.clone();
+                });
 
-            if seen_canonical.insert(canonical) {
-                found.push(candidate);
+                if seen_canonical.insert(canonical) {
+                    found.push(candidate);
+                }
             }
         }
     }
@@ -109,6 +122,117 @@ pub fn check_path_copies_in(bin_name: &str, path_var: Option<&OsStr>) -> Check {
         needs: None,
         fix: None,
     };
+}
+
+pub(super) fn current_pathext() -> Option<OsString> {
+    if cfg!(windows) {
+        return env::var_os("PATHEXT");
+    }
+    return None;
+}
+
+pub(super) fn is_explicit_path(name: &str, windows: bool) -> bool {
+    if name.contains('/') {
+        return true;
+    }
+    if windows && name.contains('\\') {
+        return true;
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return true;
+    }
+    return path
+        .components()
+        .any(|component| return matches!(component, Component::Prefix(_) | Component::RootDir));
+}
+
+pub(super) fn executable_names(
+    name: &str,
+    pathext: Option<&OsStr>,
+    use_pathext: bool,
+) -> Vec<String> {
+    if !use_pathext {
+        return vec![name.to_owned()];
+    }
+
+    let raw = pathext
+        .and_then(OsStr::to_str)
+        .filter(|value| return !value.trim().is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+
+    let mut extensions = Vec::new();
+
+    for entry in raw.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = if trimmed.starts_with('.') {
+            trimmed.to_ascii_lowercase()
+        } else {
+            format!(".{}", trimmed.to_ascii_lowercase())
+        };
+        if !extensions.contains(&normalized) {
+            extensions.push(normalized);
+        }
+    }
+
+    if extensions.is_empty() {
+        for fallback in DEFAULT_PATHEXT.split(';') {
+            extensions.push(fallback.to_ascii_lowercase());
+        }
+    }
+
+    let lower = name.to_ascii_lowercase();
+    if extensions.iter().any(|ext| return lower.ends_with(ext)) {
+        return vec![name.to_owned()];
+    }
+
+    return extensions
+        .into_iter()
+        .map(|ext| return format!("{name}{ext}"))
+        .collect();
+}
+
+pub(super) fn find_executable(
+    name: &str,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    windows: bool,
+) -> Option<PathBuf> {
+    if is_explicit_path(name, windows) {
+        let direct = PathBuf::from(name);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        if windows {
+            for candidate_name in executable_names(name, pathext, true) {
+                let candidate = PathBuf::from(candidate_name);
+
+                if candidate != direct && is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+
+    let raw_path = path_var?;
+    let names = executable_names(name, pathext, windows);
+
+    for dir in env::split_paths(raw_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate_name in &names {
+            let candidate = dir.join(candidate_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    return None;
 }
 
 pub(super) fn is_executable_file(path: &Path) -> bool {
@@ -172,8 +296,7 @@ pub fn check_dir_writable(dir: &Path) -> Outcome {
         if writable {
             return Outcome::ok(format!("{shown} is writable"));
         }
-        return Outcome::fail(format!("{shown} is not writable"))
-            .fix(Fix::command(format!("chmod u+rwx {}", shell_quote(dir))));
+        return Outcome::fail(format!("{shown} is not writable")).fix(writable_dir_fix(dir));
     }
 
     if writable {
@@ -184,10 +307,18 @@ pub fn check_dir_writable(dir: &Path) -> Outcome {
     return Outcome::fail(format!(
         "{shown} does not exist and parent {blocked} is not writable"
     ))
-    .fix(Fix::command(format!(
-        "chmod u+rwx {}",
-        shell_quote(nearest)
-    )));
+    .fix(writable_dir_fix(nearest));
+}
+
+fn writable_dir_fix(path: &Path) -> Fix {
+    #[cfg(unix)]
+    {
+        return Fix::command(format!("chmod u+rwx {}", shell_quote(path)));
+    }
+    #[cfg(not(unix))]
+    {
+        return Fix::manual(format!("Grant write permissions to {}", path.display()));
+    }
 }
 
 #[cfg(unix)]
@@ -206,6 +337,7 @@ fn is_writable_dir(dir: &Path) -> bool {
     return fs::metadata(dir).is_ok_and(|metadata| return !metadata.permissions().readonly());
 }
 
+#[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = !text.is_empty()
@@ -326,4 +458,93 @@ fn read_config<E: Display>(
         Ok(Err(problem)) => (ConfigStatus::Invalid, problem),
         Err(panic) => (ConfigStatus::Invalid, format!("parser panicked: {panic}")),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::ffi::OsStr;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::{
+        CheckStatus, check_path_copies_with, executable_names, find_executable, is_explicit_path,
+    };
+
+    fn write_exec(path: &Path) {
+        fs::write(path, b"").expect("write dummy executable");
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    #[test]
+    fn pathext_candidates_respect_order_and_existing_extensions() {
+        let default_names = executable_names("meshvet", None, true);
+        assert_eq!(
+            default_names,
+            ["meshvet.com", "meshvet.exe", "meshvet.bat", "meshvet.cmd"]
+        );
+
+        let custom = OsStr::new(".EXE;.CMD;.EXE; ;bat");
+        assert_eq!(
+            executable_names("git", Some(custom), true),
+            ["git.exe", "git.cmd", "git.bat"]
+        );
+        assert_eq!(executable_names("git.EXE", Some(custom), true), ["git.EXE"]);
+        assert_eq!(executable_names("git", Some(custom), false), ["git"]);
+    }
+
+    #[test]
+    fn explicit_path_detection_handles_windows_separators() {
+        assert!(is_explicit_path("/usr/bin/git", false));
+        assert!(!is_explicit_path(r"C:\Tools\git.exe", false));
+        assert!(is_explicit_path(r"C:\Tools\git.exe", true));
+        assert!(is_explicit_path(r".\tool.cmd", true));
+        assert!(!is_explicit_path("git", true));
+    }
+
+    #[test]
+    fn pathext_lookup_finds_exe_and_detects_duplicates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir_a = tmp.path().join("bin-a");
+        let dir_b = tmp.path().join("bin-b");
+
+        fs::create_dir_all(&dir_a).expect("mkdir a");
+
+        fs::create_dir_all(&dir_b).expect("mkdir b");
+
+        let exe_a = dir_a.join("mytool.exe");
+        write_exec(&exe_a);
+
+        let path_var = env::join_paths([&dir_a, &dir_b]).expect("join PATH");
+        let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");
+
+        let found = find_executable("mytool", Some(&path_var), Some(pathext), true);
+        assert_eq!(found.as_deref(), Some(exe_a.as_path()));
+
+        let single = check_path_copies_with("mytool", Some(&path_var), Some(pathext), true);
+        assert_eq!(single.status, CheckStatus::Ok);
+        assert!(single.message.contains("mytool.exe"));
+
+        let cmd_b = dir_b.join("mytool.cmd");
+        write_exec(&cmd_b);
+
+        let dup = check_path_copies_with("mytool", Some(&path_var), Some(pathext), true);
+        assert_eq!(dup.status, CheckStatus::Warn);
+        assert_eq!(dup.details.len(), 2);
+
+        // Explicit path without extension resolves via PATHEXT when Windows mode is active.
+        let explicit_no_ext = dir_a.join("mytool");
+        let found_explicit = find_executable(
+            &explicit_no_ext.display().to_string(),
+            None,
+            Some(pathext),
+            true,
+        );
+        assert_eq!(found_explicit.as_deref(), Some(exe_a.as_path()));
+    }
 }
