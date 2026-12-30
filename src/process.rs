@@ -6,7 +6,8 @@
 //! A [`Shutdown`](crate::run::Shutdown) token or another library's handler defers this.
 //! Descendants that leave the group are not reached.
 //!
-//! On non-Unix targets only the direct child is ended.
+//! On Windows a job object ends the child and its descendants; on other non-Unix
+//! targets only the direct child is ended.
 
 use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -79,6 +80,8 @@ pub struct ProcessGroup {
     released: bool,
     #[cfg(unix)]
     group: unix::Group,
+    #[cfg(windows)]
+    job: Option<windows::Job>,
 }
 
 impl ProcessGroup {
@@ -100,16 +103,20 @@ impl ProcessGroup {
         let mut command = command;
         // Both options describe Unix process groups.
         #[cfg(not(unix))]
-        drop(options);
+        let _ = options;
 
         #[cfg(unix)]
         let prepared = unix::prepare(&mut command, options.foreground);
 
         let child = command.spawn()?;
+        #[cfg(windows)]
+        let job = windows::Job::attach(&child);
 
         return Ok(Self {
             #[cfg(unix)]
             group: prepared.into_group(child.id())?,
+            #[cfg(windows)]
+            job,
             child,
             #[cfg(unix)]
             grace: options.grace,
@@ -158,6 +165,10 @@ impl ProcessGroup {
             self.group.retire_after_exit();
             let status = self.child.wait()?;
             self.released = true;
+            #[cfg(windows)]
+            if let Some(job) = self.job.as_mut() {
+                job.release();
+            }
             return Ok(status);
         }
 
@@ -194,6 +205,10 @@ impl ProcessGroup {
             self.released = true;
             #[cfg(unix)]
             self.group.take_back_terminal();
+            #[cfg(windows)]
+            if let Some(job) = self.job.as_mut() {
+                job.release();
+            }
         } else {
             #[cfg(unix)]
             self.group.follow_stop();
@@ -236,8 +251,14 @@ impl ProcessGroup {
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         self.group.end(&mut self.child, self.grace)?;
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_mut() {
+            job.terminate()?;
+        }
         #[cfg(not(unix))]
-        self.child.kill()?;
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+        }
 
         let status = self.child.wait()?;
         self.released = true;
@@ -258,6 +279,128 @@ impl Drop for ProcessGroup {
 fn back_off(pause: &mut Duration) {
     thread::sleep(*pause);
     *pause = (*pause * 2).min(LONGEST_POLL);
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+    use std::ptr;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Job {
+        handle: OwnedHandle,
+    }
+
+    impl Job {
+        pub(super) fn attach(child: &Child) -> Option<Self> {
+            // SAFETY: passing null security attributes and name creates an anonymous job object.
+            let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: `CreateJobObjectW` returned a newly owned non-null kernel handle.
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            if !set_kill_on_close(&handle, true) {
+                return None;
+            }
+            // SAFETY: both `handle` and `child`'s process handle are valid OS handles for this call.
+            let assigned =
+                unsafe { AssignProcessToJobObject(handle.as_raw_handle(), child.as_raw_handle()) };
+            if assigned == 0 {
+                let _ = set_kill_on_close(&handle, false);
+                return None;
+            }
+            return Some(Self { handle });
+        }
+
+        pub(super) fn release(&mut self) {
+            let _ = set_kill_on_close(&self.handle, false);
+        }
+
+        pub(super) fn terminate(&mut self) -> io::Result<()> {
+            // SAFETY: `self.handle` is a valid job object handle owned by `self`.
+            if unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+    }
+
+    fn set_kill_on_close(handle: &OwnedHandle, enabled: bool) -> bool {
+        let mut info = JobObjectExtendedLimitInformation::default();
+        if enabled {
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        let Ok(size) = u32::try_from(mem::size_of::<JobObjectExtendedLimitInformation>()) else {
+            return false;
+        };
+        // SAFETY: `handle` is a valid job handle and `info` has the layout and size expected by
+        // `JobObjectExtendedLimitInformation`.
+        return unsafe {
+            SetInformationJobObject(
+                handle.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw const info).cast::<c_void>(),
+                size,
+            ) != 0
+        };
+    }
 }
 
 #[cfg(unix)]
