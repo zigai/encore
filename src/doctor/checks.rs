@@ -135,7 +135,10 @@ pub(super) fn is_explicit_path(name: &str, windows: bool) -> bool {
     if name.contains('/') {
         return true;
     }
-    if windows && name.contains('\\') {
+    if !windows {
+        return false;
+    }
+    if name.contains('\\') {
         return true;
     }
     let path = Path::new(name);
