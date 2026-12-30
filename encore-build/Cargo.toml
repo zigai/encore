@@ -1,6 +1,6 @@
 [package]
 name = "encore-build"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.97"
 description = "Build script support that records a CLI's version, commit, date, and dirty state."
